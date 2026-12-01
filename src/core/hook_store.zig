@@ -72,11 +72,11 @@ pub fn discover(arena: std.mem.Allocator, io: std.Io, inline_set: Hooks.Set, roo
     try loadFile(arena, io, &set, try configPath(arena, root));
     var source_counts: std.StringHashMapUnmanaged(usize) = .empty;
     defer source_counts.deinit(arena);
-    inline for (std.meta.fields(Hooks.Set)) |field| {
+    inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
         source_counts.clearRetainingCapacity();
-        const definitions = try arena.dupe(Hooks.Hook, @field(set, field.name));
+        const definitions = try arena.dupe(Hooks.Hook, @field(set, field_name));
         for (definitions) |*hook| {
-            const event = @field(Hooks.Event, field.name);
+            const event = @field(Hooks.Event, field_name);
             const count = try source_counts.getOrPut(arena, hook.source);
             if (!count.found_existing) count.value_ptr.* = 0;
             const source_path = try std.fs.path.resolve(arena, &.{ root, hook.source });
@@ -93,7 +93,7 @@ pub fn discover(arena: std.mem.Allocator, io: std.Io, inline_set: Hooks.Set, roo
             hook.trusted = state.trusted;
             hook.enabled = !state.disabled;
         }
-        @field(set, field.name) = definitions;
+        @field(set, field_name) = definitions;
     }
     return set;
 }
@@ -450,8 +450,8 @@ pub fn change(arena: std.mem.Allocator, io: std.Io, set: *Hooks.Set, path: ?[]co
     const minimum_id = if (action == .trust or action == .enable) min_trust_id_chars else min_revoke_id_chars;
     if (id.len < minimum_id) return error.HookIdTooShort;
     var selected: ?[]const u8 = null;
-    inline for (std.meta.fields(Hooks.Set)) |field| {
-        for (@field(set.*, field.name)) |hook| {
+    inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
+        for (@field(set.*, field_name)) |hook| {
             if (!std.mem.startsWith(u8, hook.id, id)) continue;
             if (selected != null) return error.AmbiguousHookId;
             selected = hook.id;
@@ -475,14 +475,14 @@ pub fn change(arena: std.mem.Allocator, io: std.Io, set: *Hooks.Set, path: ?[]co
     }
     try store.put(full_id, state);
     var updated = set.*;
-    inline for (std.meta.fields(Hooks.Set)) |field| {
-        const definitions = try arena.dupe(Hooks.Hook, @field(set, field.name));
+    inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
+        const definitions = try arena.dupe(Hooks.Hook, @field(set, field_name));
         for (definitions) |*hook| {
             const saved = store.get(hook.id);
             hook.trusted = saved.trusted;
             hook.enabled = !saved.disabled;
         }
-        @field(updated, field.name) = definitions;
+        @field(updated, field_name) = definitions;
     }
     try store.save(io, filename);
     set.* = updated;
@@ -492,10 +492,10 @@ pub fn report(allocator: std.mem.Allocator, set: Hooks.Set, timeout_ms: u64, rev
     var writer: std.Io.Writer.Allocating = .init(allocator);
     errdefer writer.deinit();
     var count: usize = 0;
-    inline for (std.meta.fields(Hooks.Set)) |field| {
-        for (@field(set, field.name)) |hook| {
+    inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
+        for (@field(set, field_name)) |hook| {
             count += 1;
-            const event = @field(Hooks.Event, field.name);
+            const event = @field(Hooks.Event, field_name);
             try writer.writer.print("{s}\n  {s}  {s}  {s}  {s}  {s} timeout={d}ms\n  source: {s}\n  matcher: {s}\n", .{
                 hook.id, event.name(), if (hook.async) "background" else "synchronous", if (hook.trusted) "trusted" else "NEEDS REVIEW", if (hook.enabled) "enabled" else "disabled", @tagName(hook.type), Hooks.effectiveTimeout(event, timeout_ms, hook), hook.source, hook.matcher,
             });

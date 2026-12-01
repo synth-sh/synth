@@ -661,8 +661,8 @@ test "judgements share a ChatGPT cache of their own, apart from the agent's" {
     var base: Backend = .init(.chatgpt, .{ .allocator = a, .io = std.testing.io, .host = "", .label = "ChatGPT plan" });
     defer base.deinit();
     try base.startWithoutProbe();
-    const agent_key = [_]u8{'a'} ** 32;
-    const judge_key = [_]u8{'j'} ** 32;
+    const agent_key = @as([32]u8, @splat('a'));
+    const judge_key = @as([32]u8, @splat('j'));
     base.client.chatgpt.cache_key = agent_key;
     base.client.chatgpt.last_message_count = 12;
 

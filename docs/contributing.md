@@ -7,7 +7,7 @@ package, and knowing which is which makes the sections below concrete.
 
 ## Setup
 
-Zig 0.16 (CI pins 0.16.0) and nothing else. A build needs no model server; the
+Zig 0.17.1 (also pinned in CI) and nothing else. A build needs no model server; the
 tests never touch the network.
 
 ```sh

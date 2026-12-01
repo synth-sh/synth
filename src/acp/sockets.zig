@@ -314,7 +314,7 @@ test "a client finds nothing in a missing directory, and refuses one others can 
 }
 
 test "a socket path that will not fit an address is refused, not cut short" {
-    const long = "/tmp/" ++ "d" ** 100;
+    const long = "/tmp/" ++ &@as([100]u8, @splat('d'));
     try testing.expectError(error.SocketPathTooLong, pathFor(testing.allocator, long, "ses_abcdefgh"));
     const fits = try pathFor(testing.allocator, "/tmp/synth-1000", "ses_abcdefgh");
     defer testing.allocator.free(fits);

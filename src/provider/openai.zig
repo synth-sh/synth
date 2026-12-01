@@ -509,47 +509,46 @@ fn respond(
         attempt_turn.hook_input.provider = self.provider().name;
         var hook_attempt = Provider.Attempt.begin(attempt_turn, allocator, sink);
         defer hook_attempt.finish();
-        errdefer |err| hook_attempt.error_message = @errorName(err);
-        if (sink) |stream_sink| if (stream_sink.stopped(stream_sink.userdata)) return error.Canceled;
+        if (sink) |stream_sink| if (stream_sink.stopped(stream_sink.userdata)) return hook_attempt.fail(error.Canceled);
         var http: HttpHooks.Exchange = .{ .runner = turn.hooks, .input = hook_attempt.turn.hook_input, .url = url, .protocol = @tagName(self.wire), .stop = turn.stop };
-        const prepared = try http.request(arena, try self.buildRequest(arena, convo, turn), self.requestHeaders(true), self.extra_headers);
+        const prepared = try hook_attempt.check(http.request(arena, try hook_attempt.check(self.buildRequest(arena, convo, turn)), self.requestHeaders(true), self.extra_headers));
         const body = prepared.body;
         // `sendBodyComplete` uses the body as its write buffer, so it does not survive the send.
-        const logged = if (self.debug_log != null) try arena.dupe(u8, body) else "";
+        const logged = if (self.debug_log != null) try hook_attempt.check(arena.dupe(u8, body)) else "";
 
-        var request = try self.client.request(.POST, uri, .{
+        var request = try hook_attempt.check(self.client.request(.POST, uri, .{
             .headers = prepared.headers,
             .extra_headers = prepared.extra_headers,
             .redirect_behavior = .unhandled,
             .keep_alive = false,
-        });
+        }));
         defer {
             self.socket.forget(self.io);
             request.deinit();
         }
-        try request.sendBodyComplete(body);
+        try hook_attempt.check(request.sendBodyComplete(body));
         self.socket.watch(self.io, &request);
 
         var redirect_buffer: [4096]u8 = undefined;
-        var response = try request.receiveHead(&redirect_buffer);
-        try self.refuseRedirect(response.head);
+        var response = try hook_attempt.check(request.receiveHead(&redirect_buffer));
+        try hook_attempt.check(self.refuseRedirect(response.head));
 
         // Read before the body reader is built, which invalidates the head.
-        const head = try http.response(arena, response.head);
+        const head = try hook_attempt.check(http.response(arena, response.head));
         const sse = streamed(head.get("content-type"));
         const asked_for = retry.retryAfterMs(head.get(retry.retry_after_header));
 
-        const transfer = try arena.alloc(u8, transfer_buffer_bytes);
+        const transfer = try hook_attempt.check(arena.alloc(u8, transfer_buffer_bytes));
         const reader = response.reader(transfer);
 
         if (head.status.class() != .success) {
             const raw = reader.allocRemaining(arena, .limited(max_listing_bytes)) catch "";
-            const why = (try http.payload(arena, raw, false)).?;
+            const why = (try hook_attempt.check(http.payload(arena, raw, false))).?;
             self.captureRejection(head.status, why);
             hook_attempt.error_message = if (Provider.mentionsOverflow(why)) "ContextTooLarge" else "HttpError";
             hook_attempt.finish();
             if (self.retryWithout(why)) {
-                if (retry.pause(self.io, self.retries, sink, .{ .attempt = attempt, .allowed = true, .delay_ms = 0, .status = @intFromEnum(head.status), .error_type = @tagName(retry.errorType(head.status)), .error_message = why })) {
+                if (retry.pause(self.io, self.retries, sink, .{ .attempt = attempt, .allowed = true, .delay_ms = 0, .status = @backingInt(head.status), .error_type = @tagName(retry.errorType(head.status)), .error_message = why })) {
                     self.clearRejection();
                     attempt += 1;
                     continue;
@@ -563,8 +562,8 @@ fn respond(
                 attempt += 1;
                 continue;
             }
-            if (Provider.mentionsOverflow(why)) return error.ContextTooLarge;
-            return error.HttpError;
+            if (Provider.mentionsOverflow(why)) return hook_attempt.fail(error.ContextTooLarge);
+            return hook_attempt.fail(error.HttpError);
         }
 
         if (self.wire == .responses) {
@@ -572,14 +571,14 @@ fn respond(
             defer stream.deinit();
             stream.provider_tag = self.state_tag;
             stream.http = &http;
-            if (!sse) return error.UnexpectedResponse;
-            try stream.readEvents(arena, reader);
+            if (!sse) return hook_attempt.fail(error.UnexpectedResponse);
+            try hook_attempt.check(stream.readEvents(arena, reader));
             if (stream.failure) |failure| {
                 const detail = failure.refusal.message;
                 self.captureRejection(.ok, detail);
-                return @as(anyerror!Provider.Reply, failure.toError());
+                return hook_attempt.fail(failure.toError());
             }
-            const reply = try stream.intoReply();
+            const reply = try hook_attempt.check(stream.intoReply());
             self.log(arena, logged, reply) catch {};
             hook_attempt.complete(reply.usage);
             return reply;
@@ -591,16 +590,16 @@ fn respond(
             if (sse) {
                 stream.readEvents(arena, reader) catch |err| {
                     if (stream.rejection.len > 0) self.captureRejection(.ok, stream.rejection);
-                    return @as(anyerror!Provider.Reply, err);
+                    return hook_attempt.fail(err);
                 };
             } else {
-                const whole = try reader.allocRemaining(arena, .limited(max_listing_bytes));
+                const whole = try hook_attempt.check(reader.allocRemaining(arena, .limited(max_listing_bytes)));
                 stream.readWhole(arena, whole) catch |err| {
                     if (stream.rejection.len > 0) self.captureRejection(.ok, stream.rejection);
-                    return @as(anyerror!Provider.Reply, err);
+                    return hook_attempt.fail(err);
                 };
             }
-            const reply = try stream.intoReply();
+            const reply = try hook_attempt.check(stream.intoReply());
             self.log(arena, logged, reply) catch {};
             hook_attempt.complete(reply.usage);
             return reply;
@@ -611,13 +610,13 @@ fn respond(
         errdefer collector.deinit();
 
         if (sse) {
-            try collector.readEvents(arena, reader);
+            try hook_attempt.check(collector.readEvents(arena, reader));
         } else {
-            const whole = try reader.allocRemaining(arena, .limited(max_listing_bytes));
-            try collector.readWhole(arena, whole);
+            const whole = try hook_attempt.check(reader.allocRemaining(arena, .limited(max_listing_bytes)));
+            try hook_attempt.check(collector.readWhole(arena, whole));
         }
 
-        const reply = try collector.finish();
+        const reply = try hook_attempt.check(collector.finish());
         self.log(arena, logged, reply) catch {};
         hook_attempt.complete(reply.usage);
         return reply;
@@ -1131,7 +1130,7 @@ fn refuseRedirect(self: *OpenAIProvider, head: std.http.Client.Response.Head) er
     if (head.status.class() != .redirect) return;
     self.clearRejection();
     self.rejection = std.fmt.allocPrint(self.allocator, "{d} to {s}", .{
-        @intFromEnum(head.status),
+        @backingInt(head.status),
         headerValue(head, "location") orelse "nowhere it named",
     }) catch null;
     return error.Redirected;
@@ -1146,7 +1145,7 @@ fn captureRejection(self: *OpenAIProvider, status: std.http.Status, body: []cons
     const kept = message[0..@min(message.len, max_rejection_bytes)];
 
     self.rejection = std.fmt.allocPrint(self.allocator, "{d} {s}{s}{s}", .{
-        @intFromEnum(status),
+        @backingInt(status),
         status.phrase() orelse "",
         if (kept.len > 0) ": " else "",
         kept,

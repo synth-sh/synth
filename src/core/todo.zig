@@ -197,7 +197,7 @@ test "blank steps are dropped and long ones are cut" {
     var list: List = .init(testing.allocator);
     defer list.deinit();
 
-    const long = "x" ** (max_text_bytes * 2);
+    const long = &@as([(max_text_bytes * 2)]u8, @splat('x'));
     try list.replace(&.{
         .{ .text = "  spaced  " },
         .{ .text = "   " },

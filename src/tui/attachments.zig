@@ -1,6 +1,7 @@
 //! Things lifted out of the composer and left behind as a token.
 
 const std = @import("std");
+const repeatBytes = @import("../core/repeat.zig").bytes;
 
 const image = @import("../core/image.zig");
 const mention = @import("../core/mention.zig");
@@ -186,7 +187,7 @@ test "held images are counted, pasted text is not" {
 
     try std.testing.expectEqual(@as(usize, 0), held.imageCount());
 
-    _ = try held.addText("one\ntwo\nthree\n" ** 20);
+    _ = try held.addText(repeatBytes("one\ntwo\nthree\n", 20));
     try std.testing.expectEqual(@as(usize, 0), held.imageCount());
 
     _ = try held.addImage("aGk=", "shot.png");

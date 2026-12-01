@@ -404,7 +404,7 @@ pub fn describeError(
         error.HttpError => if (self.rejection) |why| return std.fmt.allocPrint(
             allocator,
             "{d} {s}: ollama rejected the request for `{s}`: {s}. {s}",
-            .{ @intFromEnum(self.last_status), self.last_status.phrase() orelse "HTTP error", self.model, std.mem.trimEnd(u8, why, ". \n"), advice(why) },
+            .{ @backingInt(self.last_status), self.last_status.phrase() orelse "HTTP error", self.model, std.mem.trimEnd(u8, why, ". \n"), advice(why) },
         ),
         else => return std.fmt.allocPrint(
             allocator,
@@ -667,9 +667,6 @@ fn respond(
 
     var hook_attempt: ?Provider.Attempt = null;
     defer if (hook_attempt) |*attempt| attempt.finish();
-    errdefer |err| if (hook_attempt) |*attempt| {
-        attempt.error_message = @errorName(err);
-    };
     var messages: []Ollama.Message = undefined;
     var sends: usize = 1;
     var stream = while (true) {
@@ -677,8 +674,8 @@ fn respond(
         attempt_turn.hook_input.model = self.model;
         attempt_turn.hook_input.provider = self.provider().name;
         hook_attempt = Provider.Attempt.begin(attempt_turn, allocator, sink);
-        if (sink) |stream_sink| if (stream_sink.stopped(stream_sink.userdata)) return error.Canceled;
-        messages = try self.buildMessages(convo, arena, system, turn.instruction, budget);
+        if (sink) |stream_sink| if (stream_sink.stopped(stream_sink.userdata)) return hook_attempt.?.fail(error.Canceled);
+        messages = try hook_attempt.?.check(self.buildMessages(convo, arena, system, turn.instruction, budget));
         const request: Ollama.ChatRequest = .{
             .model = self.model,
             .messages = messages,
@@ -703,8 +700,8 @@ fn respond(
                 sends += 1;
                 continue;
             }
-            if (isOverflow(why)) return error.ContextTooLarge;
-            return @as(anyerror!Provider.Reply, err);
+            if (isOverflow(why)) return hook_attempt.?.fail(error.ContextTooLarge);
+            return hook_attempt.?.fail(err);
         };
     };
     defer {
@@ -724,7 +721,7 @@ fn respond(
         calls.deinit(allocator);
     }
 
-    while (try stream.next()) |chunk| {
+    while (try hook_attempt.?.check(stream.next())) |chunk| {
         if (sink) |s| {
             if (s.stopped(s.userdata)) break;
             if (chunk.message.thinking) |thinking| s.onThinking(s.userdata, thinking);
@@ -734,11 +731,11 @@ fn respond(
                 s.onThinkingDone(s.userdata);
             }
         }
-        try text.appendSlice(allocator, chunk.message.content);
+        try hook_attempt.?.check(text.appendSlice(allocator, chunk.message.content));
 
         if (chunk.message.tool_calls) |tool_calls| {
             for (tool_calls) |call| {
-                try calls.append(allocator, try toolCall(allocator, call));
+                try hook_attempt.?.check(calls.append(allocator, try hook_attempt.?.check(toolCall(allocator, call))));
             }
         }
 
@@ -755,8 +752,8 @@ fn respond(
     if (self.runtime_limit == 0) self.runtime_limit = self.readRuntimeLimit();
 
     const reply: Provider.Reply = .{
-        .text = try text.toOwnedSlice(allocator),
-        .tool_calls = try calls.toOwnedSlice(allocator),
+        .text = try hook_attempt.?.check(text.toOwnedSlice(allocator)),
+        .tool_calls = try hook_attempt.?.check(calls.toOwnedSlice(allocator)),
         .usage = usage,
     };
     self.log(arena, messages, reply) catch {};

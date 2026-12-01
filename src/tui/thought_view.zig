@@ -2,6 +2,7 @@
 //! `agent/thought.zig` stream that a provider is filling from a worker thread.
 
 const std = @import("std");
+const repeatBytes = @import("../core/repeat.zig").bytes;
 
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -257,18 +258,18 @@ pub const View = struct {
 };
 
 test "a long trace is cut to its tail before it is drawn" {
-    const short = "0123456789" ** 4;
+    const short = repeatBytes("0123456789", 4);
     try std.testing.expectEqualStrings(short, View.tail(short, 10, 1));
 
-    const long = "0123456789" ** 40;
+    const long = repeatBytes("0123456789", 40);
     const cut = View.tail(long, 10, 1);
     try std.testing.expect(cut.len < long.len);
     try std.testing.expectEqualStrings(long[long.len - cut.len ..], cut);
 
-    const lines = "a\n" ** 40;
+    const lines = repeatBytes("a\n", 40);
     try std.testing.expect(View.tail(lines, 80, 1).len < lines.len);
 
-    const wide = "é" ** 200;
+    const wide = repeatBytes("é", 200);
     const wide_cut = View.tail(wide, 8, 1);
     try std.testing.expect(std.unicode.utf8ValidateSlice(wide_cut));
 }
@@ -278,7 +279,7 @@ test "reasoning longer than a surface can address still draws" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const trace = "the model thinks at length. " ** 8000;
+    const trace = repeatBytes("the model thinks at length. ", 8000);
 
     var view: View = .{ .text = trace, .expanded = true, .elapsed_ms = 12 };
     const ctx: vxfw.DrawContext = .{

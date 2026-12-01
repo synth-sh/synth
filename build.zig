@@ -28,9 +28,7 @@ pub fn build(b: *std.Build) !void {
     run_step.dependOn(&run_cmd.step);
 
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
@@ -60,7 +58,7 @@ pub fn build(b: *std.Build) !void {
             .target = b.graph.host,
             .imports = &.{.{ .name = "mcp", .module = b.dependency("mcp", .{
                 .target = b.graph.host,
-                .optimize = .Debug,
+                .optimize = .debug,
             }).module("mcp") }},
         }),
     });
@@ -68,7 +66,7 @@ pub fn build(b: *std.Build) !void {
 
     const release_step = b.step("release", "Build every target into zig-out/<triple>");
     for (targets) |query| {
-        const cross = binary(b, b.resolveTargetQuery(query), .ReleaseSafe, options);
+        const cross = binary(b, b.resolveTargetQuery(query), .safe, options);
         const installed = b.addInstallArtifact(cross, .{
             .dest_dir = .{ .override = .{ .custom = try query.zigTriple(b.allocator) } },
         });
@@ -78,20 +76,14 @@ pub fn build(b: *std.Build) !void {
     const archive = @tagName(pkg.name) ++ ".tar.gz";
     const tar_step = b.step("tar", "Package what `release` built into " ++ archive);
 
-    // `-C` makes the paths inside `<triple>/synth` rather than the install prefix.
-    var tar_argv: std.ArrayList([]const u8) = .empty;
-    try tar_argv.appendSlice(b.allocator, &.{
-        "tar",
-        "-C",
-        b.getInstallPath(.prefix, ""),
-        "-czf",
-        b.pathFromRoot(archive),
-    });
+    const tar_cmd = b.addSystemCommand(&.{ "tar", "-czf", archive, "-C" });
+    tar_cmd.setCwd(b.path(""));
+    tar_cmd.addDirectoryArg2(b.graph.path(.install_prefix, ""), .{ .make_absolute = true });
     for (targets) |query| {
-        try tar_argv.append(b.allocator, try query.zigTriple(b.allocator));
+        tar_cmd.addArg(try query.zigTriple(b.allocator));
     }
 
-    const tar_cmd = b.addSystemCommand(tar_argv.items);
+    tar_cmd.has_side_effects = true;
     tar_cmd.step.dependOn(release_step);
     tar_step.dependOn(&tar_cmd.step);
 }
@@ -103,7 +95,7 @@ pub fn build(b: *std.Build) !void {
 fn binary(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     options: *std.Build.Step.Options,
 ) *std.Build.Step.Compile {
     const unicode = b.dependency("uucode", .{

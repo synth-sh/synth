@@ -2,27 +2,27 @@
     .name = .synth,
     .version = "0.3.1",
     .fingerprint = 0x241431a6bf4a78b3,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .uucode = .{
-            .url = "git+https://github.com/jacobsandlund/uucode#2826a37a4562284fdacd8fa029d49509cc9bffcd",
-            .hash = "uucode-0.2.0-ZZjBPlK5VADj7fdoq7G8LIHzD5o6FSkcBXXrRWr4jnrA",
+            .url = "git+https://github.com/jacobsandlund/uucode#1fb73433bba5d93366c57f23ff2e9d7939746500",
+            .hash = "uucode-0.2.0-ZZjBPm6FVgBcY-79AHV8ckQj86z0JwOyVyj89VeZrEiv",
         },
         .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis.git#18bfc93d055c2a351978ab9470b8f8cc9aab0b92",
-            .hash = "vaxis-0.6.0-BWNV_LbDCwCd5p5hUe6qnaFqM7Obi2qvRT5CL3ScKAI-",
+            .url = "git+https://github.com/rockorager/libvaxis.git#30c30956989939af5a919b016e56aa6f8cda26e3",
+            .hash = "vaxis-0.6.0-BWNV_O8ODQBFLRjA4D0q75pHPh63iPu_v0yhpCwsAMaM",
         },
         .ollama = .{
             .url = "git+https://github.com/aw1875/ollama.zig#1b2f38470d32240994c0adee18d6d91e3b34495f",
             .hash = "ollama-1.0.3-sOWbqdWuAABJYJYVWafY5D_KNnxCR3ATqb3g20UZfKy6",
         },
         .zqlite = .{
-            .url = "git+https://github.com/karlseguin/zqlite.zig#b519eea9b1a2b5fcad68af6d0629e717e8746684",
-            .hash = "zqlite-0.0.1-RWLaY8M8nAB4m0tlSpT9A5PGUwX_JfWC5VlPjLe7lG2Q",
+            .url = "git+https://github.com/karlseguin/zqlite.zig#4fcb7569f12876522cff1e822877dc6f1ed0c523",
+            .hash = "zqlite-0.0.1-RWLaY3o_nABef7vfEg_1qMYOsuieweAwgEVHpxwOn5_f",
         },
         .clap = .{
-            .url = "git+https://github.com/Hejsil/zig-clap?ref=0.12.0#8d97efa1ee1e575443c7888d5c38e1c3fc145cf5",
-            .hash = "clap-0.12.0-oBajB7foAQDqlSwaSG5g0yq7xGbQARUsBk5T64gAOqP5",
+            .url = "git+https://github.com/Hejsil/zig-clap#16536116d63546662a96e7b8d6111334704206dc",
+            .hash = "clap-0.13.0-oBajB4XpAQDFFwkiIozDJLhwuw9fNbXmKCDt9auWzzWr",
         },
         .mcp = .{ .path = "packages/mcp" },
     },

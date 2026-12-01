@@ -64,7 +64,7 @@ pub const Exchange = struct {
             .method = @tagName(std.http.Method.POST),
             .url = self.url,
             .protocol = self.protocol,
-            .status = @intFromEnum(self.head.status),
+            .status = @backingInt(self.head.status),
             .headers = std.json.Value{ .object = visible },
             .body = body,
             .index = self.index,
@@ -78,9 +78,9 @@ pub const Exchange = struct {
     pub fn request(self: *Exchange, a: std.mem.Allocator, body: []u8, headers: std.http.Client.Request.Headers, extra: []const std.http.Header) !Request {
         if (!self.enabled(a, .http_request)) return .{ .body = body, .headers = headers, .extra_headers = extra };
         var all: std.ArrayList(std.http.Header) = .empty;
-        inline for (std.meta.fields(std.http.Client.Request.Headers)) |field| {
-            const value = @field(headers, field.name);
-            if (value == .override) try all.append(a, .{ .name = try headerName(a, field.name), .value = value.override });
+        inline for (@typeInfo(std.http.Client.Request.Headers).@"struct".field_names) |field_name| {
+            const value = @field(headers, field_name);
+            if (value == .override) try all.append(a, .{ .name = try headerName(a, field_name), .value = value.override });
         }
         try all.appendSlice(a, extra);
         const original = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
@@ -97,12 +97,12 @@ pub const Exchange = struct {
         var adjusted = headers;
         if (patch.headers) |overrides| {
             try updateHeaders(a, &all, overrides);
-            inline for (std.meta.fields(std.http.Client.Request.Headers)) |field| {
-                if (@field(adjusted, field.name) == .override) @field(adjusted, field.name) = .omit;
+            inline for (@typeInfo(std.http.Client.Request.Headers).@"struct".field_names) |field_name| {
+                if (@field(adjusted, field_name) == .override) @field(adjusted, field_name) = .omit;
                 var entries = overrides.object.iterator();
                 while (entries.next()) |entry| {
                     if (entry.value_ptr.* == .string and std.mem.eql(u8, entry.value_ptr.string, redacted_header)) continue;
-                    if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, try headerName(a, field.name))) @field(adjusted, field.name) = .omit;
+                    if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, try headerName(a, field_name))) @field(adjusted, field_name) = .omit;
                 }
             }
         } else return .{ .body = prepared, .headers = headers, .extra_headers = extra };
@@ -117,10 +117,10 @@ pub const Exchange = struct {
         if (try self.evaluate(a, .headers, null, headers.items)) |patch| {
             if (patch.body != null or patch.drop) return error.InvalidHttpHookOutput;
             if (patch.status) |status| {
-                if (status < @intFromEnum(std.http.Status.ok) or status > max_http_status) return error.InvalidHttpHookOutput;
-                const replacement: std.http.Status = @enumFromInt(status);
+                if (status < @backingInt(std.http.Status.ok) or status > max_http_status) return error.InvalidHttpHookOutput;
+                const replacement: std.http.Status = @fromBackingInt(@intCast(status));
                 if (replacement.class() == .redirect) return error.InvalidHttpHookOutput;
-                if (self.input.request_purpose == .approval_judge and status != @intFromEnum(original.status)) return error.ReviewerContextImmutable;
+                if (self.input.request_purpose == .approval_judge and status != @backingInt(original.status)) return error.ReviewerContextImmutable;
                 self.head.status = replacement;
             }
             if (patch.headers) |values| try updateHeaders(a, &headers, values);

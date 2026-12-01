@@ -423,54 +423,53 @@ fn respond(
         attempt_turn.hook_input.provider = self.provider().name;
         var hook_attempt = Provider.Attempt.begin(attempt_turn, allocator, sink);
         defer hook_attempt.finish();
-        errdefer |err| hook_attempt.error_message = @errorName(err);
-        if (sink) |stream_sink| if (stream_sink.stopped(stream_sink.userdata)) return error.Canceled;
+        if (sink) |stream_sink| if (stream_sink.stopped(stream_sink.userdata)) return hook_attempt.fail(error.Canceled);
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const token = try store.accessToken(arena);
-        const authorization = try std.fmt.allocPrint(arena, "Bearer {s}", .{token});
+        const token = try hook_attempt.check(store.accessToken(arena));
+        const authorization = try hook_attempt.check(std.fmt.allocPrint(arena, "Bearer {s}", .{token}));
         var http: HttpHooks.Exchange = .{ .runner = turn.hooks, .input = hook_attempt.turn.hook_input, .url = responses_url, .protocol = "responses", .stop = turn.stop };
-        const request_body = try self.buildRequest(arena, convo, turn);
+        const request_body = try hook_attempt.check(self.buildRequest(arena, convo, turn));
         const extra_headers = self.requestHeaders();
-        const prepared = try http.request(arena, request_body, .{ .authorization = .{ .override = authorization }, .accept_encoding = .{ .override = Provider.identity_encoding }, .content_type = .{ .override = Provider.json_content_type } }, &extra_headers);
+        const prepared = try hook_attempt.check(http.request(arena, request_body, .{ .authorization = .{ .override = authorization }, .accept_encoding = .{ .override = Provider.identity_encoding }, .content_type = .{ .override = Provider.json_content_type } }, &extra_headers));
         const body = prepared.body;
         // `sendBodyComplete` uses the body as its write buffer, so it does not survive the send.
-        const logged = if (self.debug_log != null) try arena.dupe(u8, body) else "";
-        const uri = std.Uri.parse(responses_url) catch return error.InvalidHost;
+        const logged = if (self.debug_log != null) try hook_attempt.check(arena.dupe(u8, body)) else "";
+        const uri = std.Uri.parse(responses_url) catch return hook_attempt.fail(error.InvalidHost);
 
-        var request = try self.client.request(.POST, uri, .{
+        var request = try hook_attempt.check(self.client.request(.POST, uri, .{
             .redirect_behavior = .not_allowed,
             .keep_alive = false,
             .headers = prepared.headers,
             .extra_headers = prepared.extra_headers,
-        });
+        }));
         defer {
             self.socket.forget(self.io);
             request.deinit();
         }
-        try request.sendBodyComplete(body);
+        try hook_attempt.check(request.sendBodyComplete(body));
         self.socket.watch(self.io, &request);
 
         var redirect_buffer: [4096]u8 = undefined;
-        var response = try request.receiveHead(&redirect_buffer);
-        const head = try http.response(arena, response.head);
+        var response = try hook_attempt.check(request.receiveHead(&redirect_buffer));
+        const head = try hook_attempt.check(http.response(arena, response.head));
         const retry_after = retry.retryAfterMs(head.get(retry.retry_after_header));
-        const transfer = try arena.alloc(u8, transfer_buffer_bytes);
+        const transfer = try hook_attempt.check(arena.alloc(u8, transfer_buffer_bytes));
         const reader = response.reader(transfer);
 
         if (head.status.class() != .success) {
             const raw = reader.allocRemaining(arena, .limited(max_body_bytes)) catch "";
-            const why = (try http.payload(arena, raw, false)).?;
+            const why = (try hook_attempt.check(http.payload(arena, raw, false))).?;
             self.captureRejection(head.status, why);
             const refusal = Refusal.parse(arena, why);
             hook_attempt.error_message = @errorName(refusal.toError(head.status));
             hook_attempt.finish();
 
             if (head.status == .unauthorized and !refreshed) {
-                if (retry.pause(self.io, self.retries, sink, .{ .attempt = attempt, .allowed = true, .delay_ms = 0, .status = @intFromEnum(head.status), .error_type = @tagName(retry.errorType(head.status)), .error_message = why })) {
-                    try store.forceRefresh();
+                if (retry.pause(self.io, self.retries, sink, .{ .attempt = attempt, .allowed = true, .delay_ms = 0, .status = @backingInt(head.status), .error_type = @tagName(retry.errorType(head.status)), .error_message = why })) {
+                    try hook_attempt.check(store.forceRefresh());
                     refreshed = true;
                     attempt += 1;
                     continue;
@@ -479,18 +478,18 @@ fn respond(
                 attempt += 1;
                 continue;
             }
-            if (Provider.mentionsOverflow(why)) return error.ContextTooLarge;
-            return @as(anyerror!Provider.Reply, refusal.toError(head.status));
+            if (Provider.mentionsOverflow(why)) return hook_attempt.fail(error.ContextTooLarge);
+            return hook_attempt.fail(refusal.toError(head.status));
         }
 
         var stream: ResponseStream = .init(allocator, sink);
         defer stream.deinit();
         stream.http = &http;
         stream.readEvents(arena, reader) catch |err| {
-            if (http.hook_failed) return @as(anyerror!Provider.Reply, err);
+            if (http.hook_failed) return hook_attempt.fail(err);
             if (stream.failure) |failure| {
                 self.rememberFailure(failure);
-                return @as(anyerror!Provider.Reply, failure.toError());
+                return hook_attempt.fail(failure.toError());
             }
             hook_attempt.error_message = @errorName(err);
             hook_attempt.finish();
@@ -499,14 +498,14 @@ fn respond(
                 attempt += 1;
                 continue;
             }
-            return @as(anyerror!Provider.Reply, err);
+            return hook_attempt.fail(err);
         };
         if (stream.failure) |failure| {
             self.rememberFailure(failure);
-            return @as(anyerror!Provider.Reply, failure.toError());
+            return hook_attempt.fail(failure.toError());
         }
 
-        const reply = try stream.intoReply();
+        const reply = try hook_attempt.check(stream.intoReply());
         self.log(arena, logged, reply) catch {};
         hook_attempt.complete(reply.usage);
         return reply;
@@ -593,7 +592,7 @@ fn captureRejection(self: *ChatGPTProvider, status: std.http.Status, body: []con
     const said = refusal.describe(scratch.allocator(), raw_body) catch raw_body;
     const kept = said[0..@min(said.len, max_rejection_bytes)];
     self.rejection = std.fmt.allocPrint(self.allocator, "{d} {s}{s}{s}", .{
-        @intFromEnum(status),
+        @backingInt(status),
         status.phrase() orelse "",
         if (kept.len > 0) ": " else "",
         kept,

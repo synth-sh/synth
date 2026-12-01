@@ -53,8 +53,8 @@ pub const Settings = struct {
     }
 
     pub fn merge(self: *Settings, other: Settings) void {
-        inline for (std.meta.fields(Settings)) |field| {
-            if (@field(other, field.name)) |value| @field(self, field.name) = value;
+        inline for (@typeInfo(Settings).@"struct".field_names) |field_name| {
+            if (@field(other, field_name)) |value| @field(self, field_name) = value;
         }
     }
 };

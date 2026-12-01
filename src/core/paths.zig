@@ -29,7 +29,7 @@ pub const Ownership = struct {
 pub fn ownershipNoFollow(path: []const u8) !Ownership {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPathName;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const name = try std.fmt.bufPrintZ(&buffer, "{s}", .{path});
+    const name = try std.mem.printSentinel(&buffer, "{s}", .{path}, 0);
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var found: linux.Statx = undefined;

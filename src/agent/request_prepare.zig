@@ -81,8 +81,8 @@ pub fn prepare(self: *Request) !void {
     try self.turn.settings.validate();
     self.turn.hook_input.request_settings = try std.json.Stringify.valueAlloc(a, self.turn.settings, .{ .emit_null_optional_fields = false });
     var needs_isolation = purpose != .agent;
-    inline for (std.meta.fields(@import("../core/model_policy.zig").Settings)) |field| {
-        if (@field(self.turn.settings, field.name) != null) needs_isolation = true;
+    inline for (@typeInfo(@import("../core/model_policy.zig").Settings).@"struct".field_names) |field_name| {
+        if (@field(self.turn.settings, field_name) != null) needs_isolation = true;
     }
     if (needs_isolation and self.turn.backend != null) {
         const owned = try self.ownBackend();

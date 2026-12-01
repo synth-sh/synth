@@ -5,6 +5,7 @@
 //! written into.
 
 const std = @import("std");
+const repeatBytes = @import("../core/repeat.zig").bytes;
 
 const Conversation = @import("../core/conversation.zig");
 const Provider = @import("provider.zig");
@@ -34,7 +35,7 @@ pub fn toolResult(following: []const Conversation.Message, call_id: []const u8) 
 
 test "explicit output tokens reserve context for ordinary and compacting requests" {
     const testing = std.testing;
-    const turn: Provider.Turn = .{ .system = "s" ** 40 };
+    const turn: Provider.Turn = .{ .system = &@as([40]u8, @splat('s')) };
     try testing.expectEqual(@as(usize, 590), requestBudgetForOutput(1000, turn, 400));
     try testing.expectEqual(@as(usize, 590), requestBudgetForOutput(1000, .{ .system = turn.system, .compacting = true }, 400));
     try testing.expectEqual(@as(usize, 0), requestBudgetForOutput(1000, turn, 1000));
@@ -260,17 +261,17 @@ test "the window keeps the newest messages within budget" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    try convo.add(.user, "a" ** 100);
-    try convo.add(.assistant, "b" ** 100);
-    try convo.add(.user, "c" ** 100);
-    try convo.add(.assistant, "d" ** 100);
+    try convo.add(.user, &@as([100]u8, @splat('a')));
+    try convo.add(.assistant, &@as([100]u8, @splat('b')));
+    try convo.add(.user, &@as([100]u8, @splat('c')));
+    try convo.add(.assistant, &@as([100]u8, @splat('d')));
 
     const kept = try messages(&convo, std.testing.allocator, 60, true);
     defer std.testing.allocator.free(kept);
 
     try std.testing.expectEqual(@as(usize, 2), kept.len);
-    try std.testing.expectEqualStrings("c" ** 100, kept[0].text);
-    try std.testing.expectEqualStrings("d" ** 100, kept[1].text);
+    try std.testing.expectEqualStrings(&@as([100]u8, @splat('c')), kept[0].text);
+    try std.testing.expectEqualStrings(&@as([100]u8, @splat('d')), kept[1].text);
 }
 
 test "the window always keeps the newest message" {
@@ -278,28 +279,28 @@ test "the window always keeps the newest message" {
     defer convo.deinit();
 
     try convo.add(.user, "old");
-    try convo.add(.assistant, "n" ** 100);
+    try convo.add(.assistant, &@as([100]u8, @splat('n')));
 
     const kept = try messages(&convo, std.testing.allocator, 1, true);
     defer std.testing.allocator.free(kept);
 
     try std.testing.expectEqual(@as(usize, 1), kept.len);
-    try std.testing.expectEqualStrings("n" ** 100, kept[0].text);
+    try std.testing.expectEqualStrings(&@as([100]u8, @splat('n')), kept[0].text);
 }
 
 test "the window never orphans a tool result from its call" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    try convo.add(.user, "a" ** 100);
+    try convo.add(.user, &@as([100]u8, @splat('a')));
     var calls = [_]Conversation.ToolCall{.{ .id = "1", .name = "list", .arguments = "{}" }};
     _ = try convo.append(.{
         .role = .assistant,
-        .text = "b" ** 100,
+        .text = &@as([100]u8, @splat('b')),
         .tool_calls = &calls,
     });
-    _ = try convo.append(.{ .role = .tool, .text = "c" ** 100, .tool_call_id = "1" });
-    try convo.add(.user, "d" ** 100);
+    _ = try convo.append(.{ .role = .tool, .text = &@as([100]u8, @splat('c')), .tool_call_id = "1" });
+    try convo.add(.user, &@as([100]u8, @splat('d')));
 
     const kept = try messages(&convo, std.testing.allocator, 60, true);
     defer std.testing.allocator.free(kept);
@@ -309,13 +310,13 @@ test "the window never orphans a tool result from its call" {
 }
 
 test "an image counts against the budget" {
-    const plain: Conversation.Message = .{ .role = .user, .text = "a" ** 400 };
+    const plain: Conversation.Message = .{ .role = .user, .text = &@as([400]u8, @splat('a')) };
     try std.testing.expectEqual(@as(usize, 100), estimateTokens(plain, true));
 
-    var images = [_][]const u8{"i" ** 4000};
+    var images = [_][]const u8{&@as([4000]u8, @splat('i'))};
     const with_image: Conversation.Message = .{
         .role = .user,
-        .text = "a" ** 400,
+        .text = &@as([400]u8, @splat('a')),
         .images = &images,
     };
     try std.testing.expectEqual(@as(usize, 1100), estimateTokens(with_image, true));
@@ -327,10 +328,10 @@ test "a compaction summary is the floor of the window" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    try convo.add(.user, "a" ** 100);
-    try convo.add(.assistant, "b" ** 100);
+    try convo.add(.user, &@as([100]u8, @splat('a')));
+    try convo.add(.assistant, &@as([100]u8, @splat('b')));
     _ = try convo.append(.{ .role = .system, .text = "summary of the above" });
-    try convo.add(.user, "c" ** 100);
+    try convo.add(.user, &@as([100]u8, @splat('c')));
 
     const kept = try messages(&convo, std.testing.allocator, 10_000, true);
     defer std.testing.allocator.free(kept);
@@ -424,7 +425,7 @@ test "an identical call later on makes the earlier result redundant" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    const body = "x" ** (supersede_floor * 2);
+    const body = &@as([(supersede_floor * 2)]u8, @splat('x'));
 
     try convo.add(.user, "go");
     try addRead(&convo, "1", "a.zig", body);
@@ -444,7 +445,7 @@ test "a provider that reuses call ids does not collapse the whole transcript" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    const body = "x" ** (supersede_floor * 2);
+    const body = &@as([(supersede_floor * 2)]u8, @splat('x'));
 
     try convo.add(.user, "go");
     try addRead(&convo, "call_0", "a.zig", body);
@@ -463,7 +464,7 @@ test "a repeated call is left as it was while everything fits, so the request's 
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    const body = "x" ** (supersede_floor * 2);
+    const body = &@as([(supersede_floor * 2)]u8, @splat('x'));
 
     try convo.add(.user, "go");
     try addRead(&convo, "1", "a.zig", body);
@@ -482,7 +483,7 @@ test "the room a collapsed result gives back keeps an older message in" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    const body = "x" ** (supersede_floor * 4);
+    const body = &@as([(supersede_floor * 4)]u8, @splat('x'));
 
     try convo.add(.user, "the first thing I asked");
     try addRead(&convo, "1", "a.zig", body);
@@ -500,7 +501,7 @@ test "a different call, or a short result, is left alone" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    const body = "x" ** (supersede_floor * 2);
+    const body = &@as([(supersede_floor * 2)]u8, @splat('x'));
 
     try convo.add(.user, "go");
     try addRead(&convo, "1", "a.zig", body);
@@ -520,7 +521,7 @@ test "a result with no call to match is never collapsed" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    const body = "x" ** (supersede_floor * 2);
+    const body = &@as([(supersede_floor * 2)]u8, @splat('x'));
 
     try convo.add(.user, "go");
     _ = try convo.append(.{ .role = .tool, .text = body, .tool_call_id = "missing" });
@@ -558,8 +559,8 @@ test "a summary is never sent to the model, and never costs budget" {
 test "a complete request refuses overflow and keeps the latest checkpoint" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
-    try convo.add(.user, "original task " ** 100);
-    try convo.add(.assistant, "progress " ** 100);
+    try convo.add(.user, repeatBytes("original task ", 100));
+    try convo.add(.assistant, repeatBytes("progress ", 100));
     try std.testing.expectError(error.ContextTooLarge, completeMessages(&convo, std.testing.allocator, 100, true));
     try convo.add(.system, "Summary of the task and progress.");
     try convo.add(.user, "continue");
@@ -575,7 +576,7 @@ test "expanded UI results do not crowd out request text" {
     var convo: Conversation = .init(testing.allocator);
     defer convo.deinit();
     _ = try convo.addUser("inspect this", &.{}, &.{});
-    var calls = [_]Conversation.ToolCall{.{ .id = "1", .name = "read", .arguments = "{}", .result = "expanded output" ** 4096, .status = .ok }};
+    var calls = [_]Conversation.ToolCall{.{ .id = "1", .name = "read", .arguments = "{}", .result = repeatBytes("expanded output", 4096), .status = .ok }};
     _ = try convo.append(.{
         .role = .assistant,
         .text = "checking",
@@ -594,7 +595,7 @@ test "even the newest message must fit the budget" {
     defer convo.deinit();
 
     try convo.add(.user, "old");
-    try convo.add(.assistant, "n" ** 100);
+    try convo.add(.assistant, &@as([100]u8, @splat('n')));
 
     try std.testing.expectError(error.ContextTooLarge, completeMessages(&convo, std.testing.allocator, 1, true));
 }
@@ -603,15 +604,15 @@ test "complete requests keep tool exchanges together or refuse overflow" {
     var convo: Conversation = .init(std.testing.allocator);
     defer convo.deinit();
 
-    try convo.add(.user, "a" ** 100);
+    try convo.add(.user, &@as([100]u8, @splat('a')));
     var calls = [_]Conversation.ToolCall{.{ .id = "1", .name = "list", .arguments = "{}" }};
     _ = try convo.append(.{
         .role = .assistant,
-        .text = "b" ** 100,
+        .text = &@as([100]u8, @splat('b')),
         .tool_calls = &calls,
     });
-    _ = try convo.append(.{ .role = .tool, .text = "c" ** 100, .tool_call_id = "1" });
-    try convo.add(.user, "d" ** 100);
+    _ = try convo.append(.{ .role = .tool, .text = &@as([100]u8, @splat('c')), .tool_call_id = "1" });
+    try convo.add(.user, &@as([100]u8, @splat('d')));
 
     try std.testing.expectError(error.ContextTooLarge, completeMessages(&convo, std.testing.allocator, 60, true));
     const kept = try completeMessages(&convo, std.testing.allocator, 200, true);

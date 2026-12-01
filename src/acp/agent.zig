@@ -1463,8 +1463,8 @@ const Session = struct {
     /// opens the session.
     offered_store: ?std.heap.ArenaAllocator = null,
     offered: []const synth.Offered = &.{},
-    model_cached: [catalog.all.len]?*ModelListing = .{null} ** catalog.all.len,
-    model_jobs: [catalog.all.len]?*ModelListing = .{null} ** catalog.all.len,
+    model_cached: [catalog.all.len]?*ModelListing = @splat(null),
+    model_jobs: [catalog.all.len]?*ModelListing = @splat(null),
     model_recent: u32 = 5,
 
     const Place = struct { seq: u64, call: usize };
@@ -1485,7 +1485,7 @@ const Session = struct {
         usage: std.ArrayList(u8) = .empty,
 
         fn deinit(self: *Told, allocator: std.mem.Allocator) void {
-            inline for (std.meta.fields(Told)) |slot| @field(self, slot.name).deinit(allocator);
+            inline for (@typeInfo(Told).@"struct".field_names) |field_name| @field(self, field_name).deinit(allocator);
         }
     };
 
