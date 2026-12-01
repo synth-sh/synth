@@ -17,6 +17,10 @@ zig build test-mcp     # the mcp client alone
 zig build release      # macos-arm64, linux-x86_64-gnu and -musl into zig-out/<triple>
 ```
 
+On Linux x86-64, use the musl build for interactive testing. The GNU release
+build can trap during terminal setup with Zig 0.17.0 and 0.17.1. To build just
+the musl binary, run `zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe`.
+
 Smoke tests for the running program rather than the modules:
 
 ```sh

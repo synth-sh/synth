@@ -5,7 +5,8 @@ const pkg = @import("build.zig.zon");
 /// What `zig build release` produces, one directory each.
 const targets: []const std.Target.Query = &.{
     .{ .cpu_arch = .aarch64, .os_tag = .macos },
-    .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
+    // NOTE: Zig 0.17.0 and 0.17.1 use an undersized termios buffer with glibc, crashing TUI startup: https://codeberg.org/ziglang/zig/issues/37228
+    // .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
     .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
     .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
 };
