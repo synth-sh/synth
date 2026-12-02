@@ -23,9 +23,16 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    name: Build and Test
+    runs-on: ${{ matrix.runner }}
+    name: Test ${{ matrix.arch }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: linux-x86, runner: ubuntu-latest }
+          - { arch: linux-arm, runner: ubuntu-24.04-arm }
+          - { arch: mac-arm, runner: macos-latest }
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
