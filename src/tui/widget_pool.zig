@@ -52,28 +52,28 @@ pub fn pruneWidgets(self: *Model) void {
     var thoughts = self.thought_rows.iterator();
     while (thoughts.next()) |entry| {
         if (entry.key_ptr.* >= oldest) continue;
-        self.allocator.destroy(entry.value_ptr.*);
+        self.retired_widgets.retire(entry.value_ptr.*);
         _ = self.thought_rows.remove(entry.key_ptr.*);
     }
 
     var toggles = self.paste_toggles.iterator();
     while (toggles.next()) |entry| {
         if (entry.key_ptr.* >= oldest) continue;
-        self.allocator.destroy(entry.value_ptr.*);
+        self.retired_widgets.retire(entry.value_ptr.*);
         _ = self.paste_toggles.remove(entry.key_ptr.*);
     }
 
     var cards = self.tool_cards.iterator();
     while (cards.next()) |entry| {
         if (entry.key_ptr.* >> 32 >= oldest) continue;
-        self.allocator.destroy(entry.value_ptr.*);
+        self.retired_widgets.retire(entry.value_ptr.*);
         _ = self.tool_cards.remove(entry.key_ptr.*);
     }
 
     var attachments = self.attachment_cards.iterator();
     while (attachments.next()) |entry| {
         if (entry.key_ptr.* >> 32 >= oldest) continue;
-        self.allocator.destroy(entry.value_ptr.*);
+        self.retired_widgets.retire(entry.value_ptr.*);
         _ = self.attachment_cards.remove(entry.key_ptr.*);
     }
 

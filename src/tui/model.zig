@@ -49,6 +49,7 @@ const themes = @import("themes.zig");
 const ThoughtView = @import("thought_view.zig");
 const ToolCard = @import("tool_card.zig");
 const w = @import("widgets.zig");
+const Retirement = @import("widget_retirement.zig");
 
 const Model = @This();
 
@@ -182,6 +183,7 @@ attachment_cards: std.AutoHashMapUnmanaged(u64, *AttachmentCard) = .empty,
 /// Per-message toggles for messages carrying a held-back paste, keyed by the
 /// message's `seq`.
 paste_toggles: std.AutoHashMapUnmanaged(u64, *PasteToggle) = .empty,
+retired_widgets: Retirement = .{},
 /// The widget the runtime drives, and the same one without handlers, both
 /// filled in by `app.wire`. Kept as values rather than built here so the Model
 /// never has to know which module routes its events or draws it.
@@ -323,6 +325,7 @@ pub const TranscriptDrag = struct {
 /// A message with a held-back paste keeps its own expanded flag.
 pub const PasteToggle = struct {
     expanded: bool = false,
+    retirement: Retirement.Node = .{},
 
     pub fn widget(self: *PasteToggle) vxfw.Widget {
         return .{
@@ -340,6 +343,7 @@ pub const PasteToggle = struct {
 
     fn handleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         const self: *PasteToggle = @ptrCast(@alignCast(ptr));
+        if (self.retirement.isRetired() and event != .mouse_leave) return;
         switch (event) {
             .mouse => |mouse| {
                 switch (mouse.button) {
@@ -388,16 +392,16 @@ pub fn plainWidget(self: *Model) vxfw.Widget {
 /// evicts by seq, and every tagged key is larger than any seq.
 fn clearMessageWidgets(self: *Model) void {
     var thoughts = self.thought_rows.valueIterator();
-    while (thoughts.next()) |row| self.allocator.destroy(row.*);
+    while (thoughts.next()) |row| self.retired_widgets.retire(row.*);
     self.thought_rows.clearRetainingCapacity();
     var cards = self.tool_cards.valueIterator();
-    while (cards.next()) |card| self.allocator.destroy(card.*);
+    while (cards.next()) |card| self.retired_widgets.retire(card.*);
     self.tool_cards.clearRetainingCapacity();
     var attachment_cards = self.attachment_cards.valueIterator();
-    while (attachment_cards.next()) |card| self.allocator.destroy(card.*);
+    while (attachment_cards.next()) |card| self.retired_widgets.retire(card.*);
     self.attachment_cards.clearRetainingCapacity();
     var toggles = self.paste_toggles.valueIterator();
-    while (toggles.next()) |toggle| self.allocator.destroy(toggle.*);
+    while (toggles.next()) |toggle| self.retired_widgets.retire(toggle.*);
     self.paste_toggles.clearRetainingCapacity();
     self.diff_starts.clearRetainingCapacity();
     self.block_heights.clearRetainingCapacity();
@@ -578,7 +582,7 @@ pub fn deinit(self: *Model) void {
     if (self.subagent_asked) |asked| self.allocator.free(asked.title);
     self.mirror.close();
     self.thinking.stream = null;
-    clearMessageWidgets(self);
+    self.retired_widgets.deinit(self.allocator);
     self.thought_rows.deinit(self.allocator);
     self.mentions.deinit();
     self.held.deinit();
@@ -1174,6 +1178,53 @@ test "a subagent's transcript opens when it arrives, and only the one asked for"
 
     model.closeSubagent();
     try testing.expectEqual(&model.conversation, model.shown());
+}
+
+test "a task card survives mouse dispatch while its subagent transcript replaces the frame" {
+    const testing = std.testing;
+    var model: Model = undefined;
+    try test_model.offline(&model);
+    defer model.deinit();
+    model.vtable = @import("app.zig").widget(&model);
+    model.plain_vtable = @import("app.zig").plainWidget(&model);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const draw_ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 80, .height = 24 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    var calls = [_]Conversation.ToolCall{.{ .id = "c0", .name = "task", .arguments = "{}", .status = .ok }};
+    const msg = try model.conversation.append(.{ .role = .assistant, .text = "", .tool_calls = &calls });
+    const card = try widget_pool.toolCard(&model, msg, 0, &msg.tool_calls[0]);
+    const old_surface = try card.draw(draw_ctx);
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(testing.allocator);
+    try old_surface.hitTest(testing.allocator, &hits, .{ .row = 0, .col = 0 });
+    const old_widget = hits.items[0].widget;
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    try old_widget.handleEvent(&ctx, .mouse_enter);
+    try testing.expect(card.has_mouse);
+    try expectSubagent(&model, msg.seq, 0);
+    try model.receiveSubagent(msg.seq, 0, false, try transcript(&.{"child transcript"}));
+    try testing.expectEqual(@as(u32, 0), model.tool_cards.count());
+
+    try model.widget().handleEvent(&ctx, .tick);
+    try testing.expect(model.retired_widgets.head != null);
+    ctx.consume_event = false;
+    try old_widget.handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expect(!ctx.consume_event);
+    try testing.expect(model.subagent_asked == null);
+    _ = try model.widget().draw(draw_ctx);
+    try old_widget.handleEvent(&ctx, .mouse_leave);
+    try testing.expect(!card.has_mouse);
+    try testing.expectEqual(.default, ctx.cmds.items[ctx.cmds.items.len - 1].set_mouse_shape);
+    try model.widget().handleEvent(&ctx, .tick);
+    try testing.expect(model.retired_widgets.head == null);
 }
 
 test "a task card offers its transcript once its call has started" {

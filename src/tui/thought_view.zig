@@ -13,6 +13,7 @@ pub const Stream = Thought.Stream;
 const markdown = @import("markdown.zig");
 const theme = @import("theme.zig");
 const w = @import("widgets.zig");
+const Retirement = @import("widget_retirement.zig");
 
 /// Spinner animation frames and the delay between them.
 pub const spinner_frames: []const []const u8 = &.{ w.decoration("⠋"), w.decoration("⠙"), w.decoration("⠹"), w.decoration("⠸"), w.decoration("⠼"), w.decoration("⠴"), w.decoration("⠦"), w.decoration("⠧"), w.decoration("⠇"), w.decoration("⠏") };
@@ -32,6 +33,7 @@ pub const View = struct {
     elapsed_ms: ?u64 = null,
     expanded: bool = false,
     has_mouse: bool = false,
+    retirement: Retirement.Node = .{},
     /// Index into `spinner_frames`, advanced by the model's tick handler.
     frame: u8 = 0,
     /// Column the header text starts at, to line up with assistant messages.
@@ -56,6 +58,7 @@ pub const View = struct {
     }
 
     pub fn handleEvent(self: *View, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        if (self.retirement.isRetired() and event != .mouse_leave) return;
         switch (event) {
             .mouse => |mouse| {
                 switch (mouse.button) {

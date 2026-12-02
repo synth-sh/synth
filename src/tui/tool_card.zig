@@ -11,6 +11,7 @@ const diff = @import("diff.zig");
 const theme = @import("theme.zig");
 const themes = @import("themes.zig");
 const w = @import("widgets.zig");
+const Retirement = @import("widget_retirement.zig");
 
 const ToolCard = @This();
 
@@ -52,6 +53,7 @@ start_line: usize = 1,
 
 expanded: bool = false,
 has_mouse: bool = false,
+retirement: Retirement.Node = .{},
 /// Set when this call left a subagent transcript, so the card opens it rather
 /// than unfolding in place.
 open: ?Open = null,
@@ -84,6 +86,7 @@ pub fn widget(self: *ToolCard) vxfw.Widget {
 
 fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
     const self: *ToolCard = @ptrCast(@alignCast(ptr));
+    if (self.retirement.isRetired() and event != .mouse_leave) return;
     switch (event) {
         .mouse => |mouse| {
             switch (mouse.button) {
