@@ -1,5 +1,6 @@
 //! The TUI, driving a session an ACP agent hosts.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const pkg = @import("pkg");
@@ -14,6 +15,7 @@ const Database = @import("../core/database.zig");
 const tui_app = @import("app.zig");
 const tui_bell = @import("bell.zig");
 const tui_commands = @import("commands.zig");
+const editor = @import("editor.zig");
 const Input = @import("input.zig");
 const Model = @import("model.zig");
 const themes = @import("themes.zig");
@@ -104,12 +106,47 @@ pub fn drive(
     defer tui_bell.stopFocusReports(&app);
     if (mirror.status.provider_missing) try tui_commands.showProviders(model);
 
-    try app.run(tui_app.widget(model), .{});
+    while (true) {
+        try app.run(tui_app.widget(model), .{});
+        if (!model.edit_requested) break;
+        model.edit_requested = false;
+
+        // vxfw owns the input reader; only returning from run stops it.
+        tui_bell.stopFocusReports(&app);
+        try app.vx.resetState(app.tty.writer());
+        if (builtin.os.tag != .windows and !builtin.is_test) {
+            try std.posix.tcsetattr(app.tty.fd.handle, .FLUSH, app.tty.termios);
+        }
+
+        try editDraft(model, init.environ_map);
+
+        if (builtin.os.tag != .windows and !builtin.is_test) {
+            _ = try vaxis.Tty.makeRaw(app.tty.fd.handle);
+        }
+        tui_bell.askForFocusReports(&app);
+        app.vx.queueRefresh();
+    }
     return .{
         .handle = try init.arena.allocator().dupe(u8, mirror.status.handle),
         .spoken = mirror.spoken,
         .detached = mirror.detached,
     };
+}
+
+fn editDraft(model: *Model, environ: *std.process.Environ.Map) !void {
+    const edited = editor.edit(model.allocator, model.io, environ, model.input.text.items) catch |err| {
+        model.editor_notice = switch (err) {
+            editor.Error.NoEditor => "Set $EDITOR to compose a prompt outside synth",
+            editor.Error.EditorFailed => "The editor exited without saving",
+            else => "Could not open the editor",
+        };
+        return;
+    };
+    defer model.allocator.free(edited);
+
+    model.input.clear();
+    try model.input.insertText(edited);
+    try model.followDraft();
 }
 
 /// How to come back to the session just left: on `host` through its

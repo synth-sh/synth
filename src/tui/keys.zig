@@ -13,7 +13,6 @@ const vxfw = vaxis.vxfw;
 const agents = @import("../agent/agent.zig");
 const commands = @import("commands.zig");
 const bell = @import("bell.zig");
-const editor = @import("editor.zig");
 const Model = @import("model.zig");
 const Selection = @import("selection.zig");
 const transcript_map = @import("transcript_map.zig");
@@ -295,7 +294,13 @@ pub fn openUrl(self: *Model, uri: []const u8) void {
 pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
     const self: *Model = @ptrCast(@alignCast(ptr));
     switch (event) {
-        .init => try self.scheduleTick(ctx),
+        .init => {
+            try self.scheduleTick(ctx);
+            if (self.editor_notice) |notice| {
+                self.editor_notice = null;
+                try self.notification.show(ctx, .info, notice);
+            }
+        },
         .paste_start => {
             self.pasting = true;
             self.paste_buffer.clearRetainingCapacity();
@@ -563,8 +568,11 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
             }
 
             if (key.matches('e', .{ .ctrl = true })) {
-                try openEditor(self, ctx);
-                return ctx.consumeAndRedraw();
+                if (!self.mirror.isBusy() and self.app != null) {
+                    self.edit_requested = true;
+                    ctx.quit = true;
+                }
+                return ctx.consumeEvent();
             }
 
             if (key.matches('b', .{ .ctrl = true })) {
@@ -726,28 +734,6 @@ fn reportStatus(self: *Model) void {
     self.reported = now;
     const app = self.app orelse return;
     bell.report(app, self.environ, now);
-}
-
-/// Compose the draft in `$EDITOR`, and take back what was written.
-fn openEditor(self: *Model, ctx: *vxfw.EventContext) !void {
-    if (self.mirror.isBusy()) return;
-    const app = self.app orelse return;
-    const environ = self.environ orelse return;
-
-    const edited = editor.edit(self.allocator, self.io, app, environ, self.input.text.items) catch |err| {
-        const said = switch (err) {
-            editor.Error.NoEditor => "Set $EDITOR to compose a prompt outside synth",
-            editor.Error.EditorFailed => "The editor exited without saving",
-            else => "Could not open the editor",
-        };
-        try self.notification.show(ctx, .info, said);
-        return;
-    };
-    defer self.allocator.free(edited);
-
-    self.input.clear();
-    try self.input.insertText(edited);
-    try self.followDraft();
 }
 
 /// Hand the terminal back and stop the process, the way ctrl+z does for any
