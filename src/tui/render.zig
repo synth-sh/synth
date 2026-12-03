@@ -36,7 +36,9 @@ const welcome = @import("welcome.zig");
 
 pub fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Model = @ptrCast(@alignCast(ptr));
-    return draw(self, ctx);
+    const surface = try draw(self, ctx);
+    self.retired_widgets.afterDraw();
+    return surface;
 }
 
 pub fn draw(self: *Model, ctx: vxfw.DrawContext) !vxfw.Surface {

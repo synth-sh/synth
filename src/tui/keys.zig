@@ -344,6 +344,7 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
             return;
         },
         .tick => {
+            self.retired_widgets.collect(self.allocator);
             self.tick_pending = false;
             try commands.followSignIn(self);
             const changes = try self.mirror.poll();
