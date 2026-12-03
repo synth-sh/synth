@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-synth is a terminal coding agent, written in Zig 0.16. It talks to a model
+synth is a terminal coding agent, written in Zig 0.17. It talks to a model
 server (ollama, or anything speaking the OpenAI chat API), runs tools, and
 renders a TUI. Commandline subcommands are documented in `README.md` and
 `docs/cli.md`, keys and modes in `docs/usage.md`.

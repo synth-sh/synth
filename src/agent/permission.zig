@@ -259,8 +259,8 @@ pub fn protectedPath(arena: std.mem.Allocator, io: std.Io, root: []const u8, tar
     for (control_files) |file| {
         if (try samePath(arena, io, root, file, lexical, resolved)) return true;
     }
-    inline for (std.meta.fields(Hooks.Set)) |field| {
-        for (@field(hooks, field.name)) |hook| {
+    inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
+        for (@field(hooks, field_name)) |hook| {
             if (!hook.enabled or !hook.trusted) continue;
             if (try samePath(arena, io, root, hook.source, lexical, resolved)) return true;
         }

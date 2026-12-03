@@ -7,6 +7,7 @@
 //! writing to.
 
 const std = @import("std");
+const repeatBytes = @import("../core/repeat.zig").bytes;
 const testing = std.testing;
 
 const Backend = @import("../provider/backend.zig");
@@ -187,7 +188,7 @@ test "a title loses the quotes and prefix a model wraps it in" {
 }
 
 test "a long title is cut on a character boundary" {
-    const long = "Résumé " ** 20;
+    const long = repeatBytes("Résumé ", 20);
     const cut = clean(long);
     try testing.expect(cut.len <= max_bytes);
     try testing.expect(std.unicode.utf8ValidateSlice(cut));

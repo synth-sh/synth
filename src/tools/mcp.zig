@@ -882,13 +882,13 @@ test "a local name is prefixed, namespaced and safe for a provider" {
 test "a name too long for a provider is trimmed to fit" {
     const allocator = testing.allocator;
 
-    const long = try localName(allocator, "a" ** 40, "b" ** 40);
+    const long = try localName(allocator, &@as([40]u8, @splat('a')), &@as([40]u8, @splat('b')));
     defer allocator.free(long);
 
     try testing.expect(long.len <= max_name_bytes);
     try testing.expect(std.mem.startsWith(u8, long, prefix));
     // What survives is the end: the tool's own name, not the server's.
-    try testing.expect(std.mem.endsWith(u8, long, "b" ** 10));
+    try testing.expect(std.mem.endsWith(u8, long, &@as([10]u8, @splat('b'))));
 }
 
 test "a missing or unusable schema becomes an empty object" {

@@ -2,6 +2,7 @@
 //! remembered approvals.
 
 const std = @import("std");
+const repeatBytes = @import("repeat.zig").bytes;
 const HumanIntent = @import("human_intent.zig");
 
 const zqlite = @import("zqlite");
@@ -31,7 +32,7 @@ const public_id_chars: usize = 8;
 const public_id_alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, db_path: []const u8) !Database {
-    const path = try allocator.dupeZ(u8, db_path);
+    const path = try allocator.dupeSentinel(u8, db_path, 0);
     defer allocator.free(path);
 
     try Config.ensureDir(io, db_path);
@@ -2184,8 +2185,8 @@ test "long reasoning and tool results load as previews then full bodies" {
     const project_id = try db.resolveProject("/repo", "git", "repo");
     const session_id = try db.createSession(project_id, "/repo", "qwen3");
 
-    const reasoning = "r" ** (Conversation.preview_bytes + 100);
-    const result = "x" ** (Conversation.preview_bytes + 200);
+    const reasoning = &@as([(Conversation.preview_bytes + 100)]u8, @splat('r'));
+    const result = &@as([(Conversation.preview_bytes + 200)]u8, @splat('x'));
 
     const m = try db.appendMessage(session_id, 0, "assistant", "done", 10, reasoning.len, null);
     try db.appendBlob(m, 0, "reasoning", reasoning);
@@ -2544,7 +2545,7 @@ test "a provider's replay record comes back whole on resume, and is shed with ol
 
     const project_id = try db.resolveProject("/repo", "git", "repo");
     const session_id = try db.createSession(project_id, "/repo", "gpt-test");
-    const record = "{\"provider\":\"chatgpt\",\"items\":[" ++ ("{\"type\":\"reasoning\"}," ** 400) ++ "{}]}";
+    const record = "{\"provider\":\"chatgpt\",\"items\":[" ++ (repeatBytes("{\"type\":\"reasoning\"},", 400)) ++ "{}]}";
 
     const m = try db.appendMessage(session_id, 0, "assistant", "done", null, 0, null);
     try db.appendBlob(m, 0, provider_state_blob, record);

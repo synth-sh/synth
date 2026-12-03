@@ -63,7 +63,7 @@ pub fn wait(io: std.Io, policy: Policy, sink: ?@import("provider.zig").Sink, fai
         .attempt = failure.attempt,
         .allowed = (failure.retryable orelse transient(failure.status)) and !tooLong(policy, failure.retry_after_ms),
         .delay_ms = waitMs(policy, failure.attempt, failure.retry_after_ms),
-        .status = @intFromEnum(failure.status),
+        .status = @backingInt(failure.status),
         .error_type = @tagName(errorType(failure.status)),
         .error_message = failure.message,
     });
@@ -91,7 +91,7 @@ pub fn transientText(why: []const u8) bool {
         "unavailable",      "try again",  "temporarily",
     };
     for (needles) |needle| {
-        if (std.ascii.indexOfIgnoreCase(why, needle) != null) return true;
+        if (std.ascii.findIgnoreCase(why, needle) != null) return true;
     }
     return false;
 }

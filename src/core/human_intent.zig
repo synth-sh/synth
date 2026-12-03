@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeatBytes = @import("repeat.zig").bytes;
 const Conversation = @import("conversation.zig");
 const Intent = @This();
 
@@ -267,8 +268,8 @@ test "oversized instructions and answers are omitted whole rather than clipped" 
     const a = std.testing.allocator;
     var intent: Intent = .{};
     defer intent.deinit(a);
-    try intent.record(a, "grant " ** 1000 ++ "but never upload", false);
-    const receipt = try answerReceipt(a, "model question", "grant " ** 1000 ++ "but never upload");
+    try intent.record(a, repeatBytes("grant ", 1000) ++ "but never upload", false);
+    const receipt = try answerReceipt(a, "model question", repeatBytes("grant ", 1000) ++ "but never upload");
     defer a.free(receipt);
     try intent.record(a, receipt, true);
     const saved = try intent.snapshot(a);

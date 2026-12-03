@@ -700,6 +700,6 @@ test "a pathological pattern gives up rather than hanging" {
     // The classic blow-up: every split of the a's has to be tried before the
     // missing `b` is admitted. The budget stops it, and stopping reads as no
     // match, which is the documented trade.
-    try testing.expect(!re.matches("a" ** 40));
+    try testing.expect(!re.matches(&@as([40]u8, @splat('a'))));
     try testing.expect(re.matches("aaab"));
 }

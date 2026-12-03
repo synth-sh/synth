@@ -18,7 +18,7 @@ const Config = @This();
 /// debug build looks in the working directory, so a dev checkout does not read
 /// the installed config. Owned by the caller.
 pub fn defaultPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
-    if (builtin.mode == .Debug) return allocator.dupe(u8, "config.json");
+    if (builtin.mode == .debug) return allocator.dupe(u8, "config.json");
     const base = env.get("XDG_CONFIG_HOME") orelse blk: {
         const home = env.get("HOME") orelse return error.NoHome;
         break :blk try std.fs.path.join(allocator, &.{ home, ".config" });
@@ -37,7 +37,7 @@ pub fn defaultDatabasePath(allocator: std.mem.Allocator, env: *std.process.Envir
 /// state the program writes lives. A debug build keeps it in the working
 /// directory. Owned by the caller.
 pub fn dataPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map, file: []const u8) ![]u8 {
-    if (builtin.mode == .Debug) return allocator.dupe(u8, file);
+    if (builtin.mode == .debug) return allocator.dupe(u8, file);
     const base = env.get("XDG_DATA_HOME") orelse blk: {
         const home = env.get("HOME") orelse return error.NoHome;
         break :blk try std.fs.path.join(allocator, &.{ home, ".local", "share" });
@@ -50,7 +50,7 @@ pub fn dataPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map, fil
 /// for secrets, which the agent's own tools may read there without asking.
 /// A debug build uses `<name>-dev` so it does not share a release build's.
 pub fn privateDataPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map, file: []const u8) ![]u8 {
-    const dir = if (builtin.mode == .Debug) pkg.name ++ "-dev" else pkg.name;
+    const dir = if (builtin.mode == .debug) pkg.name ++ "-dev" else pkg.name;
     const base = env.get("XDG_DATA_HOME") orelse blk: {
         const home = env.get("HOME") orelse return error.NoHome;
         break :blk try std.fs.path.join(allocator, &.{ home, ".local", "share" });

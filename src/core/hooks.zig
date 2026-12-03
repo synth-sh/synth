@@ -82,8 +82,8 @@ pub const Event = enum {
     model_resolve,
 
     pub fn name(self: Event) []const u8 {
-        inline for (std.meta.fields(Event)) |field| {
-            if (self == @field(Event, field.name)) return comptime wireName(field.name);
+        inline for (@typeInfo(Event).@"enum".field_names) |field_name| {
+            if (self == @field(Event, field_name)) return comptime wireName(field_name);
         }
         unreachable;
     }
@@ -262,23 +262,23 @@ pub const Set = struct {
     model_resolve: []const Hook = &.{},
 
     pub fn hasUntrusted(self: Set) bool {
-        inline for (std.meta.fields(Set)) |field| {
-            for (@field(self, field.name)) |hook| if (hook.enabled and !hook.trusted) return true;
+        inline for (@typeInfo(Set).@"struct".field_names) |field_name| {
+            for (@field(self, field_name)) |hook| if (hook.enabled and !hook.trusted) return true;
         }
         return false;
     }
 
     pub fn forEvent(self: Set, event: Event) []const Hook {
-        inline for (std.meta.fields(Event)) |field| {
-            if (event == @field(Event, field.name)) return @field(self, field.name);
+        inline for (@typeInfo(Event).@"enum".field_names) |field_name| {
+            if (event == @field(Event, field_name)) return @field(self, field_name);
         }
         unreachable;
     }
     pub fn append(self: *Set, allocator: std.mem.Allocator, other: Set) !void {
-        inline for (std.meta.fields(Set)) |field| {
-            const old = @field(self, field.name);
-            const added = @field(other, field.name);
-            if (added.len > 0) @field(self, field.name) = try std.mem.concat(allocator, Hook, &.{ old, added });
+        inline for (@typeInfo(Set).@"struct".field_names) |field_name| {
+            const old = @field(self, field_name);
+            const added = @field(other, field_name);
+            if (added.len > 0) @field(self, field_name) = try std.mem.concat(allocator, Hook, &.{ old, added });
         }
     }
 };
@@ -309,8 +309,8 @@ pub fn parse(allocator: std.mem.Allocator, value: std.json.Value, source: []cons
             if (definition != .object) return error.InvalidHooks;
             try parseDeclaration(allocator, definition, event, source, &hooks);
         }
-        inline for (std.meta.fields(Set)) |field| {
-            if (event == @field(Event, field.name)) @field(set, field.name) = hooks.items;
+        inline for (@typeInfo(Set).@"struct".field_names) |field_name| {
+            if (event == @field(Event, field_name)) @field(set, field_name) = hooks.items;
         }
     }
     return set;
@@ -504,10 +504,10 @@ pub const Invocation = struct {
 
     pub fn dupe(self: Invocation, arena: std.mem.Allocator) !Invocation {
         var copy = self;
-        inline for (std.meta.fields(Invocation)) |field| {
-            if (field.type == []const u8) @field(copy, field.name) = try arena.dupe(u8, @field(self, field.name));
-            if (field.type == ?[]const u8) {
-                if (@field(self, field.name)) |value| @field(copy, field.name) = try arena.dupe(u8, value);
+        inline for (@typeInfo(Invocation).@"struct".field_names, @typeInfo(Invocation).@"struct".field_types) |field_name, field_type| {
+            if (field_type == []const u8) @field(copy, field_name) = try arena.dupe(u8, @field(self, field_name));
+            if (field_type == ?[]const u8) {
+                if (@field(self, field_name)) |value| @field(copy, field_name) = try arena.dupe(u8, value);
             }
         }
         return copy;

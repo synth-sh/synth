@@ -533,8 +533,8 @@ fn leftOf(section: Section, row: Row) []const u8 {
     return if (section.invocation) pkg.name ++ " " ++ row.left else row.left;
 }
 
-fn pad(n: usize) []const u8 {
-    return " " ** n;
+fn pad(comptime n: usize) []const u8 {
+    return &@as([n]u8, @splat(' '));
 }
 
 test "a subcommand's help covers that subcommand and nothing else" {

@@ -74,7 +74,7 @@ pub fn userVersion(conn: *zqlite.Conn) !i32 {
 
 pub fn setUserVersion(conn: *zqlite.Conn, version: i32) !void {
     var buf: [64]u8 = undefined;
-    const sql = try std.fmt.bufPrintZ(&buf, "PRAGMA user_version = {d}", .{version});
+    const sql = try std.mem.printSentinel(&buf, "PRAGMA user_version = {d}", .{version}, 0);
     try conn.execNoArgs(sql.ptr);
 }
 

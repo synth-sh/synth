@@ -95,8 +95,8 @@ pub const ToolCall = struct {
     elapsed_ms: ?u64 = null,
 
     fn copyFields(from_call: anytype, to_call: anytype) void {
-        inline for (@typeInfo(ToolCall).@"struct".fields) |field| {
-            @field(to_call, field.name) = @field(from_call, field.name);
+        inline for (@typeInfo(ToolCall).@"struct".field_names) |field_name| {
+            @field(to_call, field_name) = @field(from_call, field_name);
         }
     }
 

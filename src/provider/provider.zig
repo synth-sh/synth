@@ -110,6 +110,13 @@ pub const Attempt = struct {
         attempt.emit(.pre_model_request);
         return attempt;
     }
+    pub fn check(self: *Attempt, result: anytype) @TypeOf(result) {
+        return result catch |err| self.fail(err);
+    }
+    pub fn fail(self: *Attempt, err: anytype) @TypeOf(err) {
+        if (!self.finished) self.error_message = @errorName(err);
+        return err;
+    }
     pub fn complete(self: *Attempt, usage: Usage) void {
         self.status = .completed;
         self.usage = usage;
@@ -238,7 +245,7 @@ pub fn errorType(err: anyerror, details: []const u8) []const u8 {
     while (words.next()) |word| {
         if (word.len != http_status_digits) continue;
         const code = std.fmt.parseInt(u16, word, 10) catch continue;
-        const status: std.http.Status = @enumFromInt(code);
+        const status: std.http.Status = @fromBackingInt(@intCast(code));
         const phrase = status.phrase() orelse continue;
         switch (status.class()) {
             .client_error, .server_error => {},

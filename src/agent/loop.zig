@@ -2,6 +2,7 @@
 //! back, repeat until it answers in prose.
 
 const std = @import("std");
+const repeatBytes = @import("../core/repeat.zig").bytes;
 const HookSchema = @import("../core/hook_schema.zig");
 const HookToolInput = @import("../core/hook_tool_input.zig");
 const Filesystem = @import("../tools/filesystem.zig");
@@ -4857,7 +4858,7 @@ test "an oversized compaction summary is not summarized again before a reply" {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             try testing.expect(asked.compacting);
-            return .{ .text = try allocator.dupe(u8, "summary of progress " ** 1000) };
+            return .{ .text = try allocator.dupe(u8, repeatBytes("summary of progress ", 1000)) };
         }
     };
     const fixture = try Fixture.init();
@@ -4869,7 +4870,7 @@ test "an oversized compaction summary is not summarized again before a reply" {
     loop.auto_compact_at = 0.5;
     loop.provider = .{ .name = "script", .userdata = &script, .respond = Script.respond, .context_limit = 4000 };
 
-    try loop.submit("task detail " ** 800, .{});
+    try loop.submit(repeatBytes("task detail ", 800), .{});
     try settle(&loop);
     try testing.expectEqual(@as(usize, 1), script.calls);
     try testing.expectEqual(Outcome.halted, loop.outcome.?);
@@ -4884,16 +4885,16 @@ test "a full context stops without sending a truncated request when auto-compact
     loop.system_prompt = "";
     loop.provider.context_limit = 100;
     loop.auto_compact_at = 0;
-    try loop.submit("preserve this task " ** 40, .{});
+    try loop.submit(repeatBytes("preserve this task ", 40), .{});
     try testing.expectEqual(State.idle, loop.state);
     try testing.expectEqual(Outcome.halted, loop.outcome.?);
     try testing.expectEqual(@as(u32, 0), loop.usage.calls);
-    try testing.expectEqualStrings("preserve this task " ** 40, fixture.convo.messages.items[0].text);
+    try testing.expectEqualStrings(repeatBytes("preserve this task ", 40), fixture.convo.messages.items[0].text);
 
     try loop.compact();
     try testing.expectEqual(State.idle, loop.state);
     try testing.expectEqual(@as(u32, 0), loop.usage.calls);
-    try testing.expectEqualStrings("preserve this task " ** 40, fixture.convo.messages.items[0].text);
+    try testing.expectEqualStrings(repeatBytes("preserve this task ", 40), fixture.convo.messages.items[0].text);
     const notice = lastAssistant(&fixture.convo).?.text;
     try testing.expect(std.mem.indexOf(u8, notice, "too large to compact") != null);
     try testing.expect(std.mem.indexOf(u8, notice, "/clear") != null);
@@ -5869,8 +5870,8 @@ test "a turn that will not fit compacts and carries on instead of stopping" {
 
     // Fill the window past what a turn can carry, then ask for one more.
     for (0..8) |_| {
-        _ = try fixture.convo.append(.{ .role = .user, .text = "prior work " ** 60 });
-        _ = try fixture.convo.append(.{ .role = .assistant, .text = "acknowledged " ** 60 });
+        _ = try fixture.convo.append(.{ .role = .user, .text = repeatBytes("prior work ", 60) });
+        _ = try fixture.convo.append(.{ .role = .assistant, .text = repeatBytes("acknowledged ", 60) });
     }
     try loop.submit("and now the next thing", .{});
     try settle(&loop);

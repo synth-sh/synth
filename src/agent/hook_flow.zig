@@ -207,7 +207,7 @@ const Transcript = struct {
                 std.hash.autoHash(hasher, value != null);
                 if (value) |item| hashField(hasher, item);
             },
-            .@"struct" => |info| inline for (info.fields) |field| hashField(hasher, @field(value, field.name)),
+            .@"struct" => |info| inline for (info.field_names) |field_name| hashField(hasher, @field(value, field_name)),
             else => std.hash.autoHash(hasher, value),
         }
     }

@@ -40,7 +40,7 @@ brew upgrade synth-sh/tap/synth
 
 ### Requirements
 
-- Zig 0.16
+- Zig 0.17.1
 - A model server: [ollama](https://ollama.com), or anything speaking the OpenAI
   chat API. The model has to support tool calls.
 

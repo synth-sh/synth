@@ -747,7 +747,7 @@ fn verifyRs256(key: SigningKey, signed: []const u8, signature: []const u8) !void
     switch (key.modulus.len) {
         inline 256, 384, 512 => |modulus_len| {
             if (signature.len != modulus_len) return Error.InvalidIdToken;
-            rsa.PKCS1v1_5Signature.verify(modulus_len, signature[0..modulus_len].*, signed, public_key, Sha256) catch
+            rsa.PKCS1v1_5Signature.verify(modulus_len, signature[0..modulus_len], signed, public_key, Sha256) catch
                 return Error.InvalidIdToken;
         },
         else => return Error.InvalidIdToken,
@@ -791,8 +791,8 @@ fn unixSeconds(io: std.Io) i64 {
 
 fn dupeCredentials(arena: std.mem.Allocator, source: Credentials) !Credentials {
     var copy = source;
-    inline for (std.meta.fields(Credentials)) |field| {
-        if (field.type == []const u8) @field(copy, field.name) = try arena.dupe(u8, @field(source, field.name));
+    inline for (@typeInfo(Credentials).@"struct".field_names, @typeInfo(Credentials).@"struct".field_types) |field_name, field_type| {
+        if (field_type == []const u8) @field(copy, field_name) = try arena.dupe(u8, @field(source, field_name));
     }
     return copy;
 }

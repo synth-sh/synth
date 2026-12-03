@@ -229,9 +229,9 @@ fn reloadHooks(raw: *anyopaque) !void {
 }
 
 fn sameHooks(left: Hooks.Set, right: Hooks.Set) bool {
-    inline for (std.meta.fields(Hooks.Set)) |field| {
-        const old = @field(left, field.name);
-        const new = @field(right, field.name);
+    inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
+        const old = @field(left, field_name);
+        const new = @field(right, field_name);
         if (old.len != new.len) return false;
         for (old, new) |a, b| {
             if (!std.mem.eql(u8, a.id, b.id) or a.trusted != b.trusted or a.enabled != b.enabled) return false;
@@ -245,10 +245,10 @@ fn changedHookPaths(arena: std.mem.Allocator, left: Hooks.Set, right: Hooks.Set,
     var sources: std.StringArrayHashMapUnmanaged(void) = .empty;
     var ids: std.StringHashMapUnmanaged(void) = .empty;
     for ([_]Hooks.Set{ left, right }, [_]Hooks.Set{ right, left }) |before, after| {
-        inline for (std.meta.fields(Hooks.Set)) |field| {
+        inline for (@typeInfo(Hooks.Set).@"struct".field_names) |field_name| {
             ids.clearRetainingCapacity();
-            for (@field(after, field.name)) |hook| try ids.put(arena, hook.id, {});
-            for (@field(before, field.name)) |hook| {
+            for (@field(after, field_name)) |hook| try ids.put(arena, hook.id, {});
+            for (@field(before, field_name)) |hook| {
                 if (!ids.contains(hook.id)) try sources.put(arena, if (std.mem.eql(u8, hook.source, Hooks.inline_source)) config_path else hook.source, {});
             }
         }
