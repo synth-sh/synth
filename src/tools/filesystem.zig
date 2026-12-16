@@ -109,37 +109,57 @@ fn read(ctx: Context, input: Input) !Output {
     const resolved = resolve(ctx, path) catch |err| return pathError(ctx, path, err);
     defer ctx.allocator.free(resolved);
 
-    const source = readText(ctx, resolved) catch |err| {
+    const content = readPage(ctx, resolved, path, offset, limit) catch |err| {
         return Output.err(try std.fmt.allocPrint(ctx.allocator, "read {s}: {s}", .{ path, @errorName(err) }));
     };
-    defer ctx.allocator.free(source);
+    errdefer ctx.allocator.free(content);
 
     if (std.Io.Dir.cwd().statFile(ctx.io, resolved, .{})) |stat| {
         try ctx.reads.record(ctx.io, resolved, stat.mtime.nanoseconds);
     } else |_| {}
 
-    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-    errdefer out.deinit();
+    return Output.ok(content);
+}
 
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    var number: usize = 1;
-    var shown: usize = 0;
+fn readPage(ctx: Context, resolved: []const u8, path: []const u8, offset: usize, limit: usize) ![]u8 {
+    if (ctx.files) |through| {
+        if (try through.read(through.context, ctx, resolved)) |text| {
+            defer ctx.allocator.free(text);
+            var reader: std.Io.Reader = .fixed(text);
+            return formatPage(ctx.allocator, &reader, path, offset, limit);
+        }
+    }
+
+    const file = try std.Io.Dir.cwd().openFile(ctx.io, resolved, .{ .allow_directory = false });
+    defer file.close(ctx.io);
+    var buffer: [8192]u8 = undefined;
+    var reader = file.reader(ctx.io, &buffer);
+    return formatPage(ctx.allocator, &reader.interface, path, offset, limit) catch |err| switch (err) {
+        error.ReadFailed => reader.err.?,
+        else => |e| e,
+    };
+}
+
+fn formatPage(allocator: std.mem.Allocator, reader: *std.Io.Reader, path: []const u8, offset: usize, limit: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    var prefix: [max_line_bytes]u8 = undefined;
     var total: usize = 0;
-
-    while (lines.next()) |line| : (number += 1) {
+    var shown: usize = 0;
+    while (true) {
         total += 1;
-        if (number < offset) continue;
-        if (shown == limit) continue;
-        try out.writer.print("{d:>5}  {s}\n", .{ number, clip(line) });
-        shown += 1;
+        const show = total >= offset and shown < limit;
+        const line = try readLinePrefix(reader, if (show) &prefix else &.{});
+        if (show) {
+            try out.writer.print("{d:>5}  {s}\n", .{ total, line.text });
+            shown += 1;
+        }
+        if (!line.has_newline) break;
     }
 
     if (shown == 0) {
-        return Output.ok(try std.fmt.allocPrint(
-            ctx.allocator,
-            "{s} has {d} line(s); offset {d} is past the end",
-            .{ path, total, offset },
-        ));
+        return std.fmt.allocPrint(allocator, "{s} has {d} line(s); offset {d} is past the end", .{ path, total, offset });
     }
 
     const last = offset + shown - 1;
@@ -150,7 +170,29 @@ fn read(ctx: Context, input: Input) !Output {
         );
     }
 
-    return Output.ok(try out.toOwnedSlice());
+    return out.toOwnedSlice();
+}
+
+fn readLinePrefix(reader: *std.Io.Reader, prefix: []u8) error{ReadFailed}!struct { text: []const u8, has_newline: bool } {
+    var copied: usize = 0;
+    var visible: usize = 0;
+    while (true) {
+        const chunk = reader.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return .{ .text = prefix[0..visible], .has_newline = false },
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const newline = std.mem.indexOfScalar(u8, chunk, '\n');
+        const part = chunk[0 .. newline orelse chunk.len];
+        if (visible < prefix.len) {
+            const len = @min(part.len, prefix.len - copied);
+            @memcpy(prefix[copied..][0..len], part[0..len]);
+            const trimmed = std.mem.trimEnd(u8, part, "\r");
+            if (trimmed.len != 0) visible = copied + @min(trimmed.len, len);
+            copied += len;
+        }
+        reader.toss(part.len + @intFromBool(newline != null));
+        if (newline != null) return .{ .text = prefix[0..visible], .has_newline = true };
+    }
 }
 
 /// A line as it should appear in output: long enough to be useful, short
@@ -790,6 +832,30 @@ test "read pages through a file with offset and limit" {
     const past = try fixture.call(read, "{\"path\":\"big.txt\",\"offset\":9000}");
     defer testing.allocator.free(past.content);
     try testing.expect(std.mem.indexOf(u8, past.content, "past the end") != null);
+}
+
+test "read pages through a large file and clips lines spanning buffers" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    const body = try testing.allocator.alloc(u8, 1300 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    const tail = "\r\nsecond\r\nlast";
+    @memcpy(body[body.len - tail.len ..], tail);
+    try fixture.writeFile("ci.log", body);
+
+    const first = try fixture.call(read, "{\"path\":\"ci.log\",\"limit\":1}");
+    defer testing.allocator.free(first.content);
+    try testing.expect(!first.is_error);
+    try testing.expectEqualStrings("    1  ", first.content[0..7]);
+    try testing.expectEqualStrings(body[0..max_line_bytes], first.content[7..][0..max_line_bytes]);
+    try testing.expectEqualStrings("\n\n... 2 more line(s). Read on with offset 2.\n", first.content[7 + max_line_bytes ..]);
+
+    const rest = try fixture.call(read, "{\"path\":\"ci.log\",\"offset\":2,\"limit\":2}");
+    defer testing.allocator.free(rest.content);
+    try testing.expect(!rest.is_error);
+    try testing.expectEqualStrings("    2  second\n    3  last\n", rest.content);
 }
 
 test "glob finds files by pattern and stays inside the path given" {
