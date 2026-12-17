@@ -1804,6 +1804,7 @@ const Session = struct {
             .arguments = arguments,
         }) catch |err| switch (err) {
             error.ClientGone => return tool.Output.err(try ctx.allocator.dupe(u8, "The Synth Desktop browser is disconnected.")),
+            error.Canceled => return if (ctx.outOfTime()) error.Timeout else error.Canceled,
             else => return err,
         };
         defer reply.destroy();
@@ -2971,6 +2972,14 @@ pub const Script = struct {
         if (last != null and last.?.role == .tool) return .{ .text = try allocator.dupe(u8, "done") };
 
         const calls = try allocator.alloc(Conversation.ToolCall, 1);
+        if (last != null and std.mem.eql(u8, last.?.text, "inspect network")) {
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "network-1"),
+                .name = try allocator.dupe(u8, "browser_network"),
+                .arguments = try allocator.dupe(u8, "{}"),
+            };
+            return .{ .text = try allocator.dupe(u8, ""), .tool_calls = calls };
+        }
         if (last != null and std.mem.eql(u8, last.?.text, "ask me")) {
             calls[0] = .{
                 .id = try allocator.dupe(u8, "call-1"),
@@ -4174,4 +4183,56 @@ test "session list cursors page through equal timestamps and stay within their p
     const remaining = try client.request(protocol.method.session_list, protocol.ListSessions{ .cursor = global.nextCursor.? });
     const global_tail = try rpc.parse(protocol.SessionList, arena, try client.expectResult(remaining));
     try testing.expectEqual(@as(usize, 4), global_tail.sessions.len);
+}
+
+test "browser tools follow the prompting client and route only to its connection" {
+    const fixture = try Fixture.create();
+    defer fixture.destroy();
+    const other = try fixture.connect();
+    defer other.close();
+    try other.initialize(true);
+    const desktop = try fixture.connect();
+    var connected = true;
+    defer if (connected) desktop.close();
+    const hello = try desktop.request(protocol.method.initialize, protocol.Initialize{
+        .protocolVersion = protocol.version,
+        ._meta = .{ .synth = .{ .protocol = synth.version, .browser = true } },
+    });
+    _ = try desktop.expectResult(hello);
+    const id = try fixture.arena.allocator().dupe(u8, (try desktop.open(fixture.project)).sessionId);
+    const join = try other.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = id, .cwd = fixture.project });
+    _ = try other.expectResult(join);
+    const stack = fixture.agent.session.?.stack;
+    const initial = stack.registry.tools.count();
+    for (0..2) |_| {
+        const turn = try desktop.prompt(id, "inspect network");
+        const call = try desktop.awaitMethod(synth.method.browser);
+        try testing.expectEqualStrings("network", call.params.?.object.get("operation").?.string);
+        try desktop.answer(call.id.?, browser.Result{ .content = "page timing" });
+        try testing.expectEqual(protocol.StopReason.end_turn, try desktop.stopReason(turn));
+        try testing.expectEqual(initial + @typeInfo(browser.Operation).@"enum".field_names.len, stack.registry.tools.count());
+        inline for (@typeInfo(browser.Operation).@"enum".field_names) |field| {
+            try testing.expect(std.mem.indexOf(u8, stack.loop.tools_json.?, "browser_" ++ field) != null);
+        }
+    }
+    desktop.close();
+    connected = false;
+    for (0..500) |_| {
+        if (fixture.agent.connectionCount() == 1) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+    } else return error.Timeout;
+    const result = try stack.registry.execute(.{
+        .allocator = fixture.arena.allocator(),
+        .io = testing.io,
+        .project_root = fixture.project,
+        .reads = stack.loop.reads,
+    }, "browser_network", .null);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("The Synth Desktop browser is disconnected.", result.content);
+    const turn = try other.prompt(id, "make a note");
+    const permission = try other.awaitPermission();
+    try other.choose(permission.id, "once");
+    try testing.expectEqual(protocol.StopReason.end_turn, try other.stopReason(turn));
+    try testing.expectEqual(initial, stack.registry.tools.count());
+    try testing.expect(std.mem.indexOf(u8, stack.loop.tools_json.?, "browser_") == null);
 }
