@@ -20,6 +20,7 @@ const Database = @import("../core/database.zig");
 const skill = @import("../core/skill.zig");
 const todo = @import("../core/todo.zig");
 const mcp_tools = @import("../tools/mcp.zig");
+const tool = @import("../tools/tool.zig");
 const mention = @import("../core/mention.zig");
 const Loop = @import("../agent/loop.zig");
 const Thought = @import("../agent/thought.zig");
@@ -814,6 +815,17 @@ fn keepStatus(self: *Mirror, status: synth.Status) !void {
     kept.mcp = servers;
     kept.pending_seq = if (status.pending_seq) |seq| localSeq(seq) else null;
     kept.notes = try dupeAll(arena, status.notes);
+    if (status.tool_previews) |previews| {
+        const copies = try arena.alloc(Loop.ToolPreview, previews.len);
+        for (previews, copies) |preview, *copy| copy.* = .{
+            .index = preview.index,
+            .output = .{
+                .stdout = try arena.dupe(u8, preview.output.stdout),
+                .stderr = try arena.dupe(u8, preview.output.stderr),
+            },
+        };
+        kept.tool_previews = copies;
+    }
     kept.steering = try dupeAll(arena, status.steering);
     self.status = kept;
     if (self.early) |early| {
@@ -1171,6 +1183,15 @@ pub fn toolNote(self: *const Mirror, seq: u64, index: usize) ?[]const u8 {
     if (self.status.pending_seq != seq or index >= self.status.notes.len) return null;
     const text = self.status.notes[index];
     return if (text.len == 0) null else text;
+}
+
+pub fn toolPreview(self: *const Mirror, seq: u64, index: usize) ?tool.Preview {
+    if (self.status.pending_seq != seq) return null;
+    const previews = self.status.tool_previews orelse return null;
+    for (previews) |preview| {
+        if (preview.index == index) return preview.output;
+    }
+    return null;
 }
 
 /// Whether a snapshot replaced the transcript since the last call.
@@ -1542,6 +1563,28 @@ test "device sign-in status retains its code after the incoming buffer is reused
     @memset(&code, 'x');
     try testing.expectEqualStrings("ABCD-EFGH", mirror.status.sign_in.?.user_code);
     try testing.expectEqual(@as(u16, 0), mirror.status.sign_in.?.port);
+}
+
+test "tool previews belong to their message and call and are replaced with status" {
+    var convo: Conversation = .init(testing.allocator);
+    defer convo.deinit();
+    const mirror = try offline(testing.allocator, testing.io, &convo, "here");
+    defer mirror.close();
+    var stdout = "first\n".*;
+    var stderr = "second\n".*;
+    const seq = localSeq(7);
+    try mirror.keepStatus(.{
+        .pending_seq = 7,
+        .tool_previews = &.{.{ .index = 2, .output = .{ .stdout = &stdout, .stderr = &stderr } }},
+    });
+    @memset(&stdout, 'x');
+    @memset(&stderr, 'x');
+    try testing.expectEqualStrings("first\n", mirror.toolPreview(seq, 2).?.stdout);
+    try testing.expectEqualStrings("second\n", mirror.toolPreview(seq, 2).?.stderr);
+    try testing.expect(mirror.toolPreview(seq, 0) == null);
+    try testing.expect(mirror.toolPreview(localSeq(8), 2) == null);
+    try mirror.keepStatus(.{ .pending_seq = 7 });
+    try testing.expect(mirror.toolPreview(seq, 2) == null);
 }
 
 test "only a message added at the end moves the view down" {

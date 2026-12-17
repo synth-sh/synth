@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 const Cell = vaxis.Cell;
 
 const Conversation = @import("../core/conversation.zig");
+const Preview = @import("../tools/tool.zig").Preview;
 const diff = @import("diff.zig");
 const theme = @import("theme.zig");
 const themes = @import("themes.zig");
@@ -44,6 +45,7 @@ result: ?[]const u8 = null,
 /// of the summary line so a tool that runs for minutes says something other
 /// than its own name.
 note: ?[]const u8 = null,
+preview: ?Preview = null,
 status: Conversation.ToolCall.Status = .pending,
 /// How long the call took, once it has finished. Null while it is still going.
 elapsed_ms: ?u64 = null,
@@ -132,8 +134,9 @@ pub fn draw(self: *ToolCard, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     }
     self.capped = false;
 
-    // Collapsed, a call is one line; the output is what expanding is for.
-    const body = if (self.expanded) try self.bodyLines(ctx.arena, width) else &.{};
+    const preview = if (self.status == .running) self.preview else null;
+    var lines: [2 * (1 + Preview.max_lines)][]const u8 = undefined;
+    const body = if (preview) |output| previewLines(output, &lines) else if (self.expanded) try self.bodyLines(ctx.arena, width) else &.{};
     const boxed: u16 = if (body.len > 0) 2 + box_margin * 2 else 0;
     const height: u16 = 1 + @as(u16, @intCast(body.len)) + boxed;
 
@@ -155,7 +158,9 @@ pub fn draw(self: *ToolCard, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
 
     for (body, 0..) |line, i| {
         const row: u16 = box_row + 1 + @as(u16, @intCast(i));
-        _ = w.writeText(surface, body_col, row, clip(line, width -| (body_col + 2)), body_style.cell);
+        const room = width -| (body_col + 2);
+        const text = if (preview != null) clipPreviewLine(line, room) else clip(line, room);
+        _ = w.writeText(surface, body_col, row, text, body_style.cell);
     }
 
     return surface;
@@ -382,6 +387,36 @@ fn bodyLines(self: *ToolCard, arena: std.mem.Allocator, width: u16) ![]const []c
     return lines.toOwnedSlice(arena);
 }
 
+fn previewLines(output: Preview, lines: *[2 * (1 + Preview.max_lines)][]const u8) []const []const u8 {
+    var len: usize = 0;
+    for ([_][]const u8{ "stdout", "stderr" }, [_][]const u8{ output.stdout, output.stderr }) |label, text| {
+        if (text.len == 0) continue;
+        lines[len] = label;
+        len += 1;
+        const end = text.len - @as(usize, @intFromBool(text[text.len - 1] == '\n'));
+        var it = std.mem.splitScalar(u8, text[0..end], '\n');
+        for (0..Preview.max_lines) |_| {
+            lines[len] = it.next() orelse break;
+            len += 1;
+        }
+    }
+    return lines[0..len];
+}
+
+fn clipPreviewLine(text: []const u8, width: u16) []const u8 {
+    var remaining = width;
+    var end: usize = 0;
+    var it = vaxis.unicode.graphemeIterator(text);
+    while (it.next()) |g| {
+        const bytes = g.bytes(text);
+        const columns = vaxis.gwidth.gwidth(bytes, .unicode);
+        if (columns > remaining) break;
+        remaining -= columns;
+        end += bytes.len;
+    }
+    return text[0..end];
+}
+
 /// Truncate to the visible width. Tool output is frequently much wider than
 /// the pane and wrapping it would bury the card.
 fn clip(text: []const u8, width: u16) []const u8 {
@@ -497,6 +532,32 @@ fn drawContext(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
         .max = .{ .width = width, .height = 40 },
         .cell_size = .{ .width = 10, .height = 20 },
     };
+}
+
+test "a collapsed running card shows both stream tails and drops them on settlement" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx = drawContext(arena, 40);
+    var card: ToolCard = .{ .name = "bash", .arguments = "{}", .status = .running };
+    try testing.expectEqual(@as(u16, 1), (try card.draw(ctx)).size.height);
+
+    card.preview = .{ .stdout = "one\ntwo\nthree\n", .stderr = "four\nfive\nsix\n" };
+    const live = try card.draw(ctx);
+    try testing.expectEqual(@as(u16, 13), live.size.height);
+    try testing.expect(std.mem.indexOf(u8, try rowText(arena, live, box_row + 1), "stdout") != null);
+    try testing.expect(std.mem.indexOf(u8, try rowText(arena, live, box_row + 2), "one") != null);
+    try testing.expect(std.mem.indexOf(u8, try rowText(arena, live, box_row + 5), "stderr") != null);
+    try testing.expect(std.mem.indexOf(u8, try rowText(arena, live, box_row + 6), "four") != null);
+    try testing.expectEqualStrings("é", clipPreviewLine("é界", 2));
+
+    card.status = .ok;
+    card.result = "final\n";
+    try testing.expectEqual(@as(u16, 1), (try card.draw(ctx)).size.height);
+    card.expanded = true;
+    const done = try card.draw(ctx);
+    try testing.expect(std.mem.indexOf(u8, try rowText(arena, done, box_row + 1), "final") != null);
 }
 
 test "a call collapses to one line, and expanding boxes its output" {

@@ -3318,6 +3318,26 @@ pub fn toolNote(self: *const Loop, seq: u64, index: usize) ?[]const u8 {
     return if (text.len == 0) null else text;
 }
 
+pub const ToolPreview = struct {
+    index: usize,
+    output: tool.Preview,
+};
+
+pub fn toolPreviews(self: *const Loop, arena: std.mem.Allocator) !?[]const ToolPreview {
+    if (self.state != .running_tools) return null;
+    const seq = self.pending_seq orelse return null;
+    const tools = self.tools orelse return null;
+    var previews: std.ArrayList(ToolPreview) = .empty;
+    const settled = tools.settledCount();
+    for (tools.calls[settled..], settled..) |call, slot| {
+        if (call.seq != seq) continue;
+        const output = try tools.copyPreview(arena, slot) orelse continue;
+        if (slot < tools.settledCount()) continue;
+        try previews.append(arena, .{ .index = call.index, .output = output });
+    }
+    return if (previews.items.len == 0) null else previews.items;
+}
+
 /// Take a copy of what every unsettled call is saying. Returns whether any of
 /// them changed, which is what tells the UI to draw again.
 fn refreshNotes(self: *Loop, tools: *ToolRun) !bool {

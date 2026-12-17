@@ -142,6 +142,7 @@ pub fn toolCard(
     card.start_line = diffStart(self, key, call);
     card.result = call.result;
     card.note = self.mirror.toolNote(msg.seq, call_index);
+    card.preview = if (call.status == .running and !self.inSubagent()) self.mirror.toolPreview(msg.seq, call_index) else null;
     card.status = call.status;
     card.elapsed_ms = call.elapsed_ms;
     card.open = if (self.hasSubagent(msg, call_index))

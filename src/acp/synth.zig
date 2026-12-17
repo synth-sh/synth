@@ -229,6 +229,8 @@ pub const Status = struct {
     /// What each running call last said it was doing, by index into the
     /// pending message's calls.
     notes: []const []const u8 = &.{},
+    /// Live output for calls of `pending_seq`, never part of the transcript.
+    tool_previews: ?[]const Loop.ToolPreview = null,
     /// Prompts typed while busy, waiting for the next step.
     steering: []const []const u8 = &.{},
     outcome: ?Loop.Outcome = null,
