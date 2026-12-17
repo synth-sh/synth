@@ -68,18 +68,27 @@ const placeholders: []const []const u8 = &.{ "undefined", "changeme", "your-key-
 /// A copy of `text` with anything that looks like a secret masked. Always
 /// allocates: every caller wants an owned copy regardless.
 pub fn scrub(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    return scrubText(allocator, text, false);
+}
+
+pub fn scrubPreview(allocator: std.mem.Allocator, complete_lines: []const u8) ![]u8 {
+    return scrubText(allocator, complete_lines, true);
+}
+
+fn scrubText(allocator: std.mem.Allocator, text: []const u8, streaming: bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    try write(&out.writer, text);
+    try write(&out.writer, text, streaming);
     return out.toOwnedSlice();
 }
 
-fn write(w: *std.Io.Writer, text: []const u8) !void {
+fn write(w: *std.Io.Writer, text: []const u8, streaming: bool) !void {
     var i: usize = 0;
     while (i < text.len) {
-        if (pemAt(text, i)) |end| {
+        if (pemAt(text, i)) |match| {
+            if (streaming and !match.closed) return;
             try w.writeAll(mask);
-            i = end;
+            i = match.end;
             continue;
         }
         if (atBoundary(text, i)) {
@@ -95,10 +104,14 @@ fn write(w: *std.Io.Writer, text: []const u8) !void {
                 continue;
             }
             if (assignmentAt(text, i)) |match| {
-                try w.writeAll(text[i..match.value_start]);
-                try w.writeAll(mask);
-                i = match.end;
-                continue;
+                if (streaming and !match.closed) return;
+                const value = text[match.value_start..match.end];
+                if (looksSecret(value) or (streaming and std.mem.indexOfScalar(u8, value, '\n') != null)) {
+                    try w.writeAll(text[i..match.value_start]);
+                    try w.writeAll(mask);
+                    i = match.end;
+                    continue;
+                }
             }
         }
         try w.writeByte(text[i]);
@@ -122,7 +135,7 @@ fn tokenRun(text: []const u8, from: usize) usize {
     return i - from;
 }
 
-const Match = struct { keep: usize = 0, value_start: usize = 0, end: usize };
+const Match = struct { keep: usize = 0, value_start: usize = 0, end: usize, closed: bool = true };
 
 fn prefixAt(text: []const u8, at: usize) ?Match {
     for (prefixes) |prefix| {
@@ -157,15 +170,16 @@ fn jwtAt(text: []const u8, at: usize) ?usize {
 
 /// A PEM private key, masked whole. A certificate carries the same fencing
 /// and is public, so only the key headers count.
-fn pemAt(text: []const u8, at: usize) ?usize {
+fn pemAt(text: []const u8, at: usize) ?Match {
     if (!std.mem.startsWith(u8, text[at..], "-----BEGIN ")) return null;
 
     const line_end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
     if (std.mem.indexOf(u8, text[at..line_end], "PRIVATE KEY") == null) return null;
 
-    const end_at = std.mem.indexOfPos(u8, text, line_end, "-----END ") orelse return text.len;
-    const close = std.mem.indexOfPos(u8, text, end_at + "-----END ".len, "-----") orelse return text.len;
-    return close + "-----".len;
+    const incomplete: Match = .{ .end = text.len, .closed = false };
+    const end_at = std.mem.indexOfPos(u8, text, line_end, "-----END ") orelse return incomplete;
+    const close = std.mem.indexOfPos(u8, text, end_at + "-----END ".len, "-----") orelse return incomplete;
+    return .{ .end = close + "-----".len };
 }
 
 /// `API_KEY=value`, `token: value`, `"client_secret": "value"`. The name and
@@ -193,8 +207,7 @@ fn assignmentAt(text: []const u8, at: usize) ?Match {
         } else if (std.ascii.isWhitespace(c) or c == ',' or c == ';' or c == '}' or c == ')') break;
     }
 
-    if (!looksSecret(text[start..i])) return null;
-    return .{ .value_start = start, .end = i };
+    return .{ .value_start = start, .end = i, .closed = quote == null or i < text.len };
 }
 
 fn secretName(name: []const u8) bool {

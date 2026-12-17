@@ -4,6 +4,7 @@ const std = @import("std");
 
 const Registry = @import("../tools/registry.zig");
 const tool = @import("../tools/tool.zig");
+const shell = @import("../tools/shell.zig");
 const Conversation = @import("../core/conversation.zig");
 const Hooks = @import("../core/hooks.zig");
 
@@ -54,11 +55,11 @@ stop: std.atomic.Value(bool) = .init(false),
 /// worker threads and read on the owner's.
 notes: []Note,
 reporters: []Reporter,
-notes_mutex: std.Io.Mutex = .init,
+report_mutex: std.Io.Mutex = .init,
 
 pub const max_note_bytes: usize = tool.max_progress_bytes;
 
-/// The latest line one call published. Copied in and out under `notes_mutex`,
+/// The latest line one call published. Copied in and out under `report_mutex`,
 /// never handed out by reference.
 pub const Note = struct {
     buffer: [max_note_bytes]u8 = undefined,
@@ -74,11 +75,35 @@ pub const Note = struct {
 const Reporter = struct {
     run: *ToolRun,
     index: usize,
+    preview: ?*PreviewSlot,
 
     fn report(ptr: *anyopaque, text: []const u8) void {
         const self: *Reporter = @ptrCast(@alignCast(ptr));
         self.run.setNote(self.index, text);
     }
+
+    fn reportPreview(ptr: *anyopaque, stream: tool.Preview.Stream, tail: []const u8) void {
+        const self: *Reporter = @ptrCast(@alignCast(ptr));
+        const slot = self.preview orelse return;
+        self.run.report_mutex.lockUncancelable(self.run.io);
+        defer self.run.report_mutex.unlock(self.run.io);
+        const dest = &slot.streams[@backingInt(stream)];
+        @memcpy(dest.buffer[0..tail.len], tail);
+        dest.len = tail.len;
+    }
+};
+
+const PreviewSlot = struct {
+    streams: [2]Tail = @splat(.{}),
+
+    const Tail = struct {
+        buffer: [tool.Preview.max_bytes]u8 = undefined,
+        len: usize = 0,
+
+        fn text(self: *const Tail) []const u8 {
+            return self.buffer[0..self.len];
+        }
+    };
 };
 
 pub const Call = struct {
@@ -146,6 +171,12 @@ pub fn start(
 
     const reporters = try allocator.alloc(Reporter, approved.len);
     errdefer allocator.free(reporters);
+    for (reporters, calls, 0..) |*reporter, call, at| {
+        const preview = if (std.mem.eql(u8, call.name, shell.tool_name)) try hook_arena.allocator().create(PreviewSlot) else null;
+        if (preview) |slot| slot.* = .{};
+        reporter.* = .{ .run = self, .index = at, .preview = preview };
+    }
+
     // A call cancelled before its handler ran writes nothing, so seed every slot.
     for (results, calls) |*result, call| {
         result.* = .{ .index = call.index, .content = "", .is_error = true };
@@ -166,8 +197,6 @@ pub fn start(
         .notes = notes,
         .reporters = reporters,
     };
-
-    for (self.reporters, 0..) |*reporter, at| reporter.* = .{ .run = self, .index = at };
 
     if (self.hooks) |runner| if (runner.runtime) |runtime| {
         for (self.calls) |call| runtime.retainSnapshot(call.hook_input.transcript_path);
@@ -200,18 +229,32 @@ pub fn cancel(self: *ToolRun) void {
 /// Copy what the call at `index` last said into `out`, returning its length.
 /// A copy rather than a slice: the worker may overwrite it at any moment.
 pub fn copyNote(self: *ToolRun, index: usize, out: *Note) void {
-    self.notes_mutex.lockUncancelable(self.io);
-    defer self.notes_mutex.unlock(self.io);
+    self.report_mutex.lockUncancelable(self.io);
+    defer self.report_mutex.unlock(self.io);
     out.* = self.notes[index];
 }
 
 fn setNote(self: *ToolRun, index: usize, text: []const u8) void {
-    self.notes_mutex.lockUncancelable(self.io);
-    defer self.notes_mutex.unlock(self.io);
+    self.report_mutex.lockUncancelable(self.io);
+    defer self.report_mutex.unlock(self.io);
 
     const note = &self.notes[index];
     note.len = @min(text.len, max_note_bytes);
     @memcpy(note.buffer[0..note.len], text[0..note.len]);
+}
+
+pub fn copyPreview(self: *ToolRun, arena: std.mem.Allocator, index: usize) !?tool.Preview {
+    const slot = self.reporters[index].preview orelse return null;
+    const copy = blk: {
+        self.report_mutex.lockUncancelable(self.io);
+        defer self.report_mutex.unlock(self.io);
+        break :blk slot.*;
+    };
+    if (copy.streams[0].len == 0 and copy.streams[1].len == 0) return null;
+    return .{
+        .stdout = try arena.dupe(u8, copy.streams[0].text()),
+        .stderr = try arena.dupe(u8, copy.streams[1].text()),
+    };
 }
 
 pub fn isFinished(self: *ToolRun) bool {
@@ -329,6 +372,10 @@ fn runOne(self: *ToolRun, index: usize) void {
         .cancelled = &self.stop,
         .allow_outside = call.allow_outside,
         .progress = .{ .userdata = &self.reporters[index], .report = Reporter.report },
+        .preview = if (self.reporters[index].preview != null) .{
+            .userdata = &self.reporters[index],
+            .report = Reporter.reportPreview,
+        } else null,
         .call_index = call.index,
     };
 

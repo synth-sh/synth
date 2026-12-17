@@ -32,6 +32,7 @@ pub const Context = struct {
     /// is watching says something other than "running". Null where nothing is
     /// listening - a test, a one-off run.
     progress: ?Progress = null,
+    preview: ?PreviewReporter = null,
     /// Where this call sits in the message that asked for it, so what a tool
     /// leaves behind can be matched back to the call that produced it.
     call_index: usize = 0,
@@ -134,6 +135,21 @@ pub const Progress = struct {
     /// Publish one short line, replacing whatever the last one was. The text is
     /// copied, so the caller keeps its own.
     report: *const fn (*anyopaque, []const u8) void,
+};
+
+pub const Preview = struct {
+    pub const max_bytes: usize = 1024;
+    pub const max_lines: usize = 12;
+    pub const Stream = enum { stdout, stderr };
+
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+};
+
+pub const PreviewReporter = struct {
+    userdata: *anyopaque,
+    /// Replace one stream with a sanitized tail of complete lines. The receiver copies it.
+    report: *const fn (*anyopaque, Preview.Stream, []const u8) void,
 };
 
 /// How long a tool call may run before the caller gives up on it. Long enough

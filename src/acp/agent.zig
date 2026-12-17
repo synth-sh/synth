@@ -706,10 +706,14 @@ fn hears(connection: *const Connection, audience: Audience) bool {
 }
 
 fn broadcast(self: *Agent, audience: Audience, line: []const u8) void {
+    self.broadcastLine(audience, line, false);
+}
+
+fn broadcastLine(self: *Agent, audience: Audience, line: []const u8, preview_status: bool) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     for (self.connections.items) |connection| {
-        if (hears(connection, audience)) connection.push(line);
+        if (hears(connection, audience)) connection.pushLine(line, preview_status);
     }
 }
 
@@ -1233,6 +1237,7 @@ const Connection = struct {
     ready: std.Io.Condition = .init,
     outbox: std.ArrayList([]u8) = .empty,
     outbox_bytes: usize = 0,
+    trailing_preview_status: bool = false,
     /// No more is sent: the client fell too far behind, or is going.
     closing: bool = false,
 
@@ -1284,19 +1289,30 @@ const Connection = struct {
     /// Queue an encoded line. A client that has fallen too far behind is
     /// sent nothing more.
     fn push(self: *Connection, line: []const u8) void {
+        self.pushLine(line, false);
+    }
+
+    fn pushLine(self: *Connection, line: []const u8, preview_status: bool) void {
         const io = self.agent.io;
         const allocator = self.agent.allocator;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closing) return;
-        if (self.outbox_bytes + line.len > max_outbox_bytes) return self.overflow();
+        // Coalesce consecutive previews without moving a status ahead of any other frame.
+        const previous = if (preview_status and self.trailing_preview_status) &self.outbox.items[self.outbox.items.len - 1] else null;
+        const replaced_bytes = if (previous) |old| old.len else 0;
+        if (self.outbox_bytes - replaced_bytes + line.len > max_outbox_bytes) return self.overflow();
 
         const copy = allocator.dupe(u8, line) catch return self.overflow();
-        self.outbox.append(allocator, copy) catch {
+        if (previous) |old| {
+            allocator.free(old.*);
+            old.* = copy;
+        } else self.outbox.append(allocator, copy) catch {
             allocator.free(copy);
             return self.overflow();
         };
-        self.outbox_bytes += copy.len;
+        self.trailing_preview_status = preview_status;
+        self.outbox_bytes = self.outbox_bytes - replaced_bytes + copy.len;
         self.ready.signal(io);
     }
 
@@ -1357,6 +1373,7 @@ const Connection = struct {
             }
             std.mem.swap(std.ArrayList([]u8), &batch, &self.outbox);
             self.outbox_bytes = 0;
+            self.trailing_preview_status = false;
             self.mutex.unlock(io);
 
             defer {
@@ -2020,10 +2037,11 @@ const Session = struct {
         try self.publishStream(arena, send);
         try self.tellState(arena, send);
 
+        const status = try self.currentStatus(arena);
         var encoded: std.Io.Writer.Allocating = .init(arena);
-        try rpc.notify(&encoded.writer, synth.method.status, synth.StatusUpdate{ .sessionId = self.handle, .status = try self.currentStatus(arena) });
+        try rpc.notify(&encoded.writer, synth.method.status, synth.StatusUpdate{ .sessionId = self.handle, .status = status });
         if (!std.mem.eql(u8, encoded.written(), self.sent_status.items)) {
-            if (send) self.agent.broadcast(.synth, encoded.written());
+            if (send) self.agent.broadcastLine(.synth, encoded.written(), status.tool_previews != null);
             self.sent_status.clearRetainingCapacity();
             try self.sent_status.appendSlice(self.allocator, encoded.written());
         }
@@ -2310,6 +2328,7 @@ const Session = struct {
             .pending_proposals = try self.pendingProposals(arena),
             .approval_mode = loop.approvals,
             .notes = notes,
+            .tool_previews = try loop.toolPreviews(arena),
             .steering = steering,
             .outcome = loop.outcome,
             .request = if (loop.request != null) loop.requests_started else null,
@@ -2930,7 +2949,7 @@ pub const Script = struct {
             calls[0] = .{
                 .id = try allocator.dupe(u8, "call-1"),
                 .name = try allocator.dupe(u8, "bash"),
-                .arguments = try std.fmt.allocPrint(allocator, "{{\"command\":\"{s}\"}}", .{last.?.text["run: ".len..]}),
+                .arguments = try std.fmt.allocPrint(allocator, "{{\"command\":{f}}}", .{std.json.fmt(last.?.text["run: ".len..], .{})}),
             };
             return .{ .text = try allocator.dupe(u8, ""), .tool_calls = calls };
         }
@@ -3992,6 +4011,103 @@ test "a client that attaches while a call waits is asked about it too" {
     const withdrawn = try host.awaitMethod(protocol.method.cancel_request);
     const cancel = try rpc.parse(protocol.CancelRequest, host.arena.allocator(), withdrawn.params);
     try testing.expect(mine.id.eql(rpc.Id.from(cancel.requestId).?));
+    try testing.expectEqual(protocol.StopReason.end_turn, try host.stopReason(prompted));
+}
+
+test "a slow connection keeps only the newest consecutive preview status" {
+    var agent: Agent = undefined;
+    agent.allocator = testing.allocator;
+    agent.io = testing.io;
+    var connection: Connection = .{ .agent = &agent, .input = undefined, .output = undefined, .lines = .init(testing.allocator) };
+    defer connection.lines.deinit();
+    defer {
+        for (connection.outbox.items) |line| testing.allocator.free(line);
+        connection.outbox.deinit(testing.allocator);
+    }
+
+    connection.pushLine("earlier preview", true);
+    connection.pushLine("latest preview", true);
+    connection.push("transcript update");
+    connection.pushLine("another preview", true);
+    connection.pushLine("last preview", true);
+    connection.push("settled status");
+    const expected = [_][]const u8{ "latest preview", "transcript update", "last preview", "settled status" };
+    try testing.expectEqual(expected.len, connection.outbox.items.len);
+    var bytes: usize = 0;
+    for (expected, connection.outbox.items) |want, actual| {
+        try testing.expectEqualStrings(want, actual);
+        bytes += want.len;
+    }
+    try testing.expectEqual(bytes, connection.outbox_bytes);
+}
+
+test "running Bash streams both previews, includes them on attach, then settles with the normal result" {
+    const fixture = try Fixture.create();
+    defer fixture.destroy();
+    const host = try fixture.connect();
+    defer host.close();
+    try host.initialize(true);
+    const session = (try host.open(fixture.project)).sessionId;
+    const prompted = try host.prompt(session,
+        \\run: printf 'first\n'; while [[ ! -e proceed ]]; do sleep .02; done;
+        \\printf 'second\n' >&2; while [[ ! -e finish ]]; do sleep .02; done; printf tail
+    );
+    try host.choose((try host.awaitPermission()).id, "once");
+
+    const Waiting = struct {
+        stream: enum { stdout, stderr, settled },
+        fn matches(self: @This(), status: synth.Status) bool {
+            if (self.stream == .settled) return status.tool_previews == null;
+            const previews = status.tool_previews orelse return false;
+            for (previews) |preview| {
+                const text = switch (self.stream) {
+                    .stdout => preview.output.stdout,
+                    .stderr => preview.output.stderr,
+                    .settled => unreachable,
+                };
+                if (text.len != 0) return true;
+            }
+            return false;
+        }
+    };
+    const first = try host.awaitStatus(Waiting{ .stream = .stdout });
+    try testing.expectEqual(Loop.State.running_tools, first.state);
+    const preview = first.tool_previews.?[0];
+    try testing.expectEqual(@as(usize, 0), preview.index);
+    try testing.expectEqualStrings("first\n", preview.output.stdout);
+    try testing.expectEqualStrings("", preview.output.stderr);
+
+    const guest = try fixture.connect();
+    defer guest.close();
+    try guest.initialize(true);
+    const attach = try guest.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = session, .cwd = fixture.project });
+    const attached = try guest.awaitMethod(synth.method.snapshot);
+    const snapshot = try rpc.parse(synth.Snapshot, guest.arena.allocator(), attached.params);
+    _ = try guest.expectResult(attach);
+    try testing.expectEqual(first.pending_seq, snapshot.status.pending_seq);
+    try testing.expectEqualStrings(preview.output.stdout, snapshot.status.tool_previews.?[0].output.stdout);
+    const running = snapshot.messages[snapshot.messages.len - 1].tool_calls[0];
+    try testing.expectEqual(Conversation.ToolCall.Status.running, running.status);
+    try testing.expect(running.result == null);
+
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "project/proceed", .data = "" });
+    const second = try guest.awaitStatus(Waiting{ .stream = .stderr });
+    try testing.expectEqual(Loop.State.running_tools, second.state);
+    try testing.expectEqualStrings("first\n", second.tool_previews.?[0].output.stdout);
+    try testing.expectEqualStrings("second\n", second.tool_previews.?[0].output.stderr);
+
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "project/finish", .data = "" });
+    while (true) {
+        const message = try guest.awaitMethod(synth.method.updated);
+        const update = try rpc.parse(synth.Appended, guest.arena.allocator(), message.params);
+        if (update.message.seq != first.pending_seq) continue;
+        const call = update.message.tool_calls[0];
+        if (!call.status.isSettled()) continue;
+        try testing.expectEqual(Conversation.ToolCall.Status.ok, call.status);
+        try testing.expectEqualStrings("first\ntail\nsecond\n", call.result.?);
+        break;
+    }
+    _ = try guest.awaitStatus(Waiting{ .stream = .settled });
     try testing.expectEqual(protocol.StopReason.end_turn, try host.stopReason(prompted));
 }
 

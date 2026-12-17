@@ -386,8 +386,9 @@ const Block = union(enum) {
     /// a turn is in flight. Growth there is what the scroll offset has to be
     /// compensated for; growth anywhere else is history being paged in, which
     /// happens above the viewport and moves nothing.
-    fn inTail(self: Block) bool {
+    fn inTail(self: Block, pending_seq: ?u64) bool {
         return switch (self) {
+            .tool => |at| at.msg.seq == pending_seq,
             .thinking, .streaming, .steering, .steering_more, .recap => true,
             else => false,
         };
@@ -593,6 +594,7 @@ fn blockKey(self: *Model, block: Block, width: u16) ?u64 {
         },
         .tool => |at| {
             const call = &at.msg.tool_calls[at.index];
+            if (call.status == .running and !self.inSubagent() and self.mirror.toolPreview(at.msg.seq, at.index) != null) return null;
             std.hash.autoHash(&hasher, @as(u8, 6));
             std.hash.autoHash(&hasher, at.msg.seq);
             std.hash.autoHash(&hasher, at.index);
@@ -709,6 +711,7 @@ pub fn drawTranscript(
     const budget: i32 = @as(i32, height) * 2 + @as(i32, self.scroll);
     const visible_from: i32 = @as(i32, self.scroll);
     const visible_to: i32 = visible_from + height;
+    const pending_seq = if (self.inSubagent()) null else self.mirror.status.pending_seq;
 
     var shown: std.ArrayList(Placed) = .empty;
     var total: i32 = 0;
@@ -744,7 +747,7 @@ pub fn drawTranscript(
 
         const consumed = @as(i32, placed.height) + Model.block_gap;
         total += consumed;
-        if (blocks[i].inTail()) tail += consumed;
+        if (blocks[i].inTail(pending_seq)) tail += consumed;
 
         if (total >= budget and i > 0) {
             exhausted = false;

@@ -26,6 +26,13 @@ image comes along as a picture, and a name with spaces is written
 saved. The value is run through a shell, so `EDITOR="code -w"` works as long as
 it waits.
 
+## Running commands
+
+A running Bash card shows up to 12 recent lines each from stdout and stderr.
+Lines appear once the command flushes them to the pipe. Buffered output and
+progress bars that rewrite the same line may not show up until the command
+finishes. After it exits, click the card to see the normal command result.
+
 ## Copying
 
 Drag with the mouse to select, and let go to copy: the text goes to the
@@ -36,8 +43,8 @@ left out of what is copied.
 
 In the transcript a selection can reach past the screen: scroll with the wheel
 while dragging, or hold the pointer at the top or bottom edge and the view
-scrolls by itself. What is copied is what the transcript draws, so a collapsed
-card copies as its one line; expand it first to copy what it holds.
+scrolls by itself. What is copied is what the transcript draws. Expand a
+finished tool card to copy its output instead of its summary.
 
 Most terminals select on their own while a modifier is held, usually `shift`,
 and that selection is the terminal's, not synth's.
