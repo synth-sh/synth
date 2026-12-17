@@ -2,7 +2,7 @@ const std = @import("std");
 const Registry = @import("../tools/registry.zig");
 const tool = @import("../tools/tool.zig");
 
-pub const Operation = enum { navigate, snapshot, click, fill, scroll };
+pub const Operation = enum { navigate, snapshot, click, fill, scroll, release };
 
 pub const Result = struct {
     content: []const u8,
@@ -13,7 +13,7 @@ const Run = *const fn (ctx: tool.Context, operation: Operation, arguments: std.j
 
 const definitions = .{
     .{
-        .navigate, "Open an absolute HTTP or HTTPS URL in the browser for this Synth Desktop chat. You can use it to check a local development server.",
+        .navigate, "Open an absolute HTTP or HTTPS URL in the browser for this Synth Desktop chat. Browser use locks the tab until release or turn end. If the user takes control, stop browser actions and wait for them to hand it back.",
         \\{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}
     },
     .{
@@ -29,6 +29,10 @@ const definitions = .{
         \\{"type":"object","properties":{"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"],"additionalProperties":false}
     },
     .{
+        .release, "Unlock the browser for the user, for example to sign in. Wait for the user before continuing, then take a new snapshot.",
+        \\{"type":"object","properties":{},"additionalProperties":false}
+    },
+    .{
         .scroll, "Scroll the browser viewport up or down by about one screen.",
         \\{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"],"additionalProperties":false}
     },
@@ -42,7 +46,7 @@ pub fn install(registry: *Registry, context: *anyopaque, comptime run: Run) !voi
             .name = name(operation),
             .description = definition[1],
             .schema = definition[2],
-            .read_only = operation == .snapshot or operation == .scroll,
+            .read_only = operation == .snapshot or operation == .scroll or operation == .release,
             .handler = handler(operation, run),
             .userdata = context,
             .timeout_ms = 35_000,
