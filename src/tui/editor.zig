@@ -4,13 +4,9 @@
 //! terminal program that asks for prose solves it the same way: write what is
 //! there to a file, run the editor the user already knows, read it back.
 
-const builtin = @import("builtin");
 const std = @import("std");
 
-const vaxis = @import("vaxis");
-const vxfw = vaxis.vxfw;
-
-const bell = @import("bell.zig");
+const paths = @import("../core/paths.zig");
 
 /// Ceiling on what comes back, so a stray `$EDITOR` pointed at something huge
 /// cannot be pasted into a prompt whole.
@@ -21,20 +17,16 @@ const draft_name_bytes = 64;
 
 pub const Error = error{ NoEditor, EditorFailed };
 
-/// What the user typed, or null when they left the file empty. Caller owns it.
-///
-/// `app` is borrowed for the length of the call: the terminal is handed back
-/// before the editor starts and taken again once it exits.
+/// What the user typed, with trailing whitespace removed. Caller owns it.
 pub fn edit(
     allocator: std.mem.Allocator,
     io: std.Io,
-    app: ?*vxfw.App,
     environ: *std.process.Environ.Map,
     draft: []const u8,
 ) ![]u8 {
     const command = editorFor(environ) orelse return Error.NoEditor;
 
-    var dir = try std.Io.Dir.openDirAbsolute(io, tempRoot(environ), .{});
+    var dir = try std.Io.Dir.openDirAbsolute(io, paths.tempRoot(environ), .{});
     defer dir.close(io);
 
     var name_buffer: [draft_name_bytes]u8 = undefined;
@@ -54,11 +46,7 @@ pub fn edit(
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buffer[0..try dir.realPathFile(io, name, &path_buffer)];
 
-    {
-        var handed = HandOver.take(app);
-        defer handed.give();
-        try run(allocator, io, command, path);
-    }
+    try run(allocator, io, command, path);
 
     const edited = try dir.readFileAlloc(io, name, allocator, max_draft_bytes);
     errdefer allocator.free(edited);
@@ -95,13 +83,6 @@ fn editorFor(environ: *std.process.Environ.Map) ?[]const u8 {
     return null;
 }
 
-fn tempRoot(environ: *std.process.Environ.Map) []const u8 {
-    if (environ.get("TMPDIR")) |value| {
-        if (value.len > 0) return std.mem.trimEnd(u8, value, "/");
-    }
-    return "/tmp";
-}
-
 /// Run the editor through a shell, so `EDITOR="code -w"` and the like work.
 fn run(allocator: std.mem.Allocator, io: std.Io, command: []const u8, path: []const u8) !void {
     const line = try std.fmt.allocPrint(allocator, "{s} \"$1\"", .{command});
@@ -120,47 +101,6 @@ fn run(allocator: std.mem.Allocator, io: std.Io, command: []const u8, path: []co
         else => return Error.EditorFailed,
     }
 }
-
-/// The terminal, lent to a child process and taken back afterwards. Same dance
-/// as suspending: leave the alternate screen and raw mode on the way out, and
-/// put every mode back on the way in.
-const HandOver = struct {
-    app: ?*vxfw.App,
-    in_band_resize: bool = false,
-
-    fn take(maybe: ?*vxfw.App) HandOver {
-        if (builtin.os.tag == .windows or builtin.is_test) return .{ .app = null };
-
-        const app = maybe orelse return .{ .app = null };
-        const writer = app.tty.writer();
-        const self: HandOver = .{ .app = app, .in_band_resize = app.vx.state.in_band_resize };
-
-        app.vx.resetState(writer) catch {};
-        std.posix.tcsetattr(app.tty.fd.handle, .FLUSH, app.tty.termios) catch {};
-        return self;
-    }
-
-    fn give(self: *HandOver) void {
-        if (builtin.os.tag == .windows or builtin.is_test) return;
-        const app = self.app orelse return;
-        const writer = app.tty.writer();
-
-        _ = vaxis.Tty.makeRaw(app.tty.fd.handle) catch {};
-        app.vx.enterAltScreen(writer) catch {};
-        app.vx.enableDetectedFeatures(writer) catch {};
-        app.vx.setMouseMode(writer, true) catch {};
-        app.vx.setBracketedPaste(writer, true) catch {};
-        app.vx.subscribeToColorSchemeUpdates(writer) catch {};
-        writer.writeAll(bell.focus_set) catch {};
-        if (self.in_band_resize) {
-            writer.writeAll(vaxis.ctlseqs.in_band_resize_set) catch {};
-            app.vx.state.in_band_resize = true;
-        }
-        writer.flush() catch {};
-
-        app.vx.queueRefresh();
-    }
-};
 
 test "the draft goes out to the editor and what it wrote comes back" {
     const testing = std.testing;
@@ -187,7 +127,7 @@ test "the draft goes out to the editor and what it wrote comes back" {
     defer testing.allocator.free(command);
     try environ.put("EDITOR", command);
 
-    const out = try edit(testing.allocator, io, null, &environ, "the draft");
+    const out = try edit(testing.allocator, io, &environ, "the draft");
     defer testing.allocator.free(out);
 
     // Trimmed, so the prompt is what was written rather than what was saved.
@@ -212,7 +152,7 @@ test "no editor configured is reported rather than guessed at" {
 
     try testing.expectError(
         Error.NoEditor,
-        edit(testing.allocator, testing.io, null, &environ, "draft"),
+        edit(testing.allocator, testing.io, &environ, "draft"),
     );
 }
 
@@ -241,8 +181,8 @@ test "a temp root comes from TMPDIR when it is set" {
     var environ: std.process.Environ.Map = .init(testing.allocator);
     defer environ.deinit();
 
-    try testing.expectEqualStrings("/tmp", tempRoot(&environ));
+    try testing.expectEqualStrings("/tmp", paths.tempRoot(&environ));
 
     try environ.put("TMPDIR", "/run/user/1000/");
-    try testing.expectEqualStrings("/run/user/1000", tempRoot(&environ));
+    try testing.expectEqualStrings("/run/user/1000", paths.tempRoot(&environ));
 }

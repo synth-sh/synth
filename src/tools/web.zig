@@ -140,7 +140,7 @@ fn search(ctx: Context, input: Input) !Output {
         .accepted => if (backend == .duckduckgo) return fail(ctx, throttled_message, .{}),
         .unauthorized, .forbidden => return fail(ctx, "web_search: the search key was rejected", .{}),
         .too_many_requests => return fail(ctx, "web_search: rate limited by the search backend", .{}),
-        else => return fail(ctx, "web_search: the search backend returned {d}", .{@intFromEnum(reply.status)}),
+        else => return fail(ctx, "web_search: the search backend returned {d}", .{@backingInt(reply.status)}),
     }
 
     return switch (backend) {
@@ -331,7 +331,7 @@ fn resultLink(arena: std.mem.Allocator, href: []const u8) !?[]const u8 {
     if (href.len == 0) return null;
 
     const at = std.mem.indexOf(u8, href, redirect_marker) orelse {
-        if (std.ascii.indexOfIgnoreCase(href, "duckduckgo.com") != null) return null;
+        if (std.ascii.findIgnoreCase(href, "duckduckgo.com") != null) return null;
         if (std.mem.startsWith(u8, href, "//")) return try std.fmt.allocPrint(arena, "https:{s}", .{href});
         return try arena.dupe(u8, href);
     };
@@ -380,7 +380,7 @@ fn fetch(ctx: Context, input: Input) !Output {
     if (reply.status.class() != .success) {
         return fail(ctx, "web_fetch: {s} returned {d} {s}", .{
             url,
-            @intFromEnum(reply.status),
+            @backingInt(reply.status),
             reply.status.phrase() orelse "",
         });
     }
@@ -599,7 +599,7 @@ fn mediaType(content_type: []const u8) []const u8 {
 }
 
 fn isHtml(content_type: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(content_type, "html") != null;
+    return std.ascii.findIgnoreCase(content_type, "html") != null;
 }
 
 /// Whether a body is worth putting in front of a model at all. A PDF or an

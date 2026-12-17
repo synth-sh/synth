@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-synth is a terminal coding agent, written in Zig 0.16. It talks to a model
+synth is a terminal coding agent, written in Zig 0.17. It talks to a model
 server (ollama, or anything speaking the OpenAI chat API), runs tools, and
 renders a TUI. Commandline subcommands are documented in `README.md` and
 `docs/cli.md`, keys and modes in `docs/usage.md`.
@@ -86,6 +86,7 @@ sprinkles comments over otherwise readable code will be rejected.
 - Run `zig fmt` on changed files before committing
 - Commit messages follow Conventional Commits with a scope, as in the log:
   `feat(tui): ...`, `fix(tools): ...`
+- Use GitHub's generated release notes. Leave `CHANGELOG.md` unchanged.
 - Do not use shortcuts or workarounds. Always prefer clean and idiomatic
   solutions.
 - Tests must pass (`zig build test`) before a change is done. If a test fails,

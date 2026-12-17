@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 
 const theme = @import("theme.zig");
 const w = @import("widgets.zig");
+const Retirement = @import("widget_retirement.zig");
 
 const AttachmentCard = @This();
 
@@ -24,6 +25,7 @@ body: []const u8 = "",
 
 expanded: bool = false,
 has_mouse: bool = false,
+retirement: Retirement.Node = .{},
 
 pub fn widget(self: *AttachmentCard) vxfw.Widget {
     return .{
@@ -35,6 +37,7 @@ pub fn widget(self: *AttachmentCard) vxfw.Widget {
 
 fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
     const self: *AttachmentCard = @ptrCast(@alignCast(ptr));
+    if (self.retirement.isRetired() and event != .mouse_leave) return;
     switch (event) {
         .mouse => |mouse| {
             switch (mouse.button) {

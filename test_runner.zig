@@ -115,7 +115,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             slow.clearRetainingCapacity();
         }
 
-        std.testing.allocator_instance = .{};
+        std.testing.allocator_instance = .init(gpa, .{
+            .canary = 0xc3a701ba,
+            .check_write_after_free = true,
+        });
         std.testing.io_instance = .init(std.testing.allocator, .{
             .argv0 = .init(init.args),
             .environ = init.environ,
@@ -127,7 +130,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const took = now() - started;
 
         std.testing.io_instance.deinit();
-        const leaked = std.testing.allocator_instance.deinit() == .leak;
+        const leaked = std.testing.allocator_instance.deinit() != 0;
 
         group_ms += took;
         const name = nameOf(t.name);

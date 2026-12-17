@@ -40,7 +40,7 @@ brew upgrade synth-sh/tap/synth
 
 ### Requirements
 
-- Zig 0.16
+- Zig 0.17.1
 - A model server: [ollama](https://ollama.com), or anything speaking the OpenAI
   chat API. The model has to support tool calls.
 
@@ -76,7 +76,8 @@ provider.
   key, environment overrides, pruning
 - [CLI](docs/cli.md): subcommands and flags, ACP, remote sessions over ssh
 - [MCP](docs/mcp.md): servers in `config.json`, auth, `/mcp`
-- [Hooks](docs/hooks.md): running commands on lifecycle events, with examples
+- [Hooks guide](docs/hooks.md): automate actions with walkthroughs and examples
+- [Hooks reference](docs/hooks-reference.md): events, configuration, and JSON
 - [Skills](docs/skills.md): writing and finding them
 
 Working on the code? Read [the contributing guide](docs/contributing.md)

@@ -549,7 +549,7 @@ test "a unified diff stays in one column however wide the pane is" {
     try testing.expectEqualStrings("+", line[1..2]);
 
     // And it has the whole pane, not the half a second column would have left.
-    const long = "x" ** 90;
+    const long = &@as([90]u8, @splat('x'));
     const wide = try unify(arena, try rows(arena, "", long ++ "\n", 1));
     const room = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 1 });
     draw(room, wide, .{ .arena = arena, .row = 0, .col = 0, .width = width });

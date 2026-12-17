@@ -7,7 +7,7 @@ package, and knowing which is which makes the sections below concrete.
 
 ## Setup
 
-Zig 0.16 (CI pins 0.16.0) and nothing else. A build needs no model server; the
+Zig 0.17.1 (also pinned in CI) and nothing else. A build needs no model server; the
 tests never touch the network.
 
 ```sh
@@ -16,6 +16,10 @@ zig build test         # whole tree plus the mcp package, about ten seconds
 zig build test-mcp     # the mcp client alone
 zig build release      # macos-arm64, linux-x86_64-gnu and -musl into zig-out/<triple>
 ```
+
+On Linux x86-64, use the musl build for interactive testing. The GNU release
+build can trap during terminal setup with Zig 0.17.0 and 0.17.1. To build just
+the musl binary, run `zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe`.
 
 Smoke tests for the running program rather than the modules:
 

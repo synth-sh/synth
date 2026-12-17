@@ -13,7 +13,6 @@ const vxfw = vaxis.vxfw;
 const agents = @import("../agent/agent.zig");
 const commands = @import("commands.zig");
 const bell = @import("bell.zig");
-const editor = @import("editor.zig");
 const Model = @import("model.zig");
 const Selection = @import("selection.zig");
 const transcript_map = @import("transcript_map.zig");
@@ -295,7 +294,13 @@ pub fn openUrl(self: *Model, uri: []const u8) void {
 pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
     const self: *Model = @ptrCast(@alignCast(ptr));
     switch (event) {
-        .init => try self.scheduleTick(ctx),
+        .init => {
+            try self.scheduleTick(ctx);
+            if (self.editor_notice) |notice| {
+                self.editor_notice = null;
+                try self.notification.show(ctx, .info, notice);
+            }
+        },
         .paste_start => {
             self.pasting = true;
             self.paste_buffer.clearRetainingCapacity();
@@ -339,10 +344,14 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
             return;
         },
         .tick => {
+            self.retired_widgets.collect(self.allocator);
             self.tick_pending = false;
             try commands.followSignIn(self);
             const changes = try self.mirror.poll();
-            if (self.mirror.takeModelsFailed()) self.models.asking = 0;
+            if (self.mirror.takeModelsFailed()) {
+                self.models.asking = 0;
+                self.review_models_requested = false;
+            }
             if (self.mirror.takeFailedDraft()) |draft| {
                 defer self.allocator.free(draft);
                 if (self.input.text.items.len == 0) {
@@ -357,6 +366,7 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
             if (self.mirror.takeSwitched()) try self.showReplacedTranscript();
             try self.followSubagent();
             while (self.mirror.takeAnswer()) |answer| try commands.showAnswer(self, ctx, answer);
+            if (changes.directory) try self.refreshDirectory();
             if (changes.any) try commands.refreshMcpPicker(self);
             if (changes.transcript) {
                 widget_pool.pruneWidgets(self);
@@ -440,6 +450,18 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
                     .choose => {
                         if (self.effort_picker.selected()) |level| try commands.setEffort(self, ctx, level);
                         self.effort_picker.close();
+                    },
+                }
+                return ctx.consumeAndRedraw();
+            }
+
+            if (self.review_picker.open) {
+                switch (self.review_picker.handleKey(key)) {
+                    .none => {},
+                    .cancel => self.review_picker.close(),
+                    .choose => {
+                        if (self.review_picker.selected()) |model| try commands.setReviewModel(self, ctx, model);
+                        self.review_picker.close();
                     },
                 }
                 return ctx.consumeAndRedraw();
@@ -547,8 +569,11 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
             }
 
             if (key.matches('e', .{ .ctrl = true })) {
-                try openEditor(self, ctx);
-                return ctx.consumeAndRedraw();
+                if (!self.mirror.isBusy() and self.app != null) {
+                    self.edit_requested = true;
+                    ctx.quit = true;
+                }
+                return ctx.consumeEvent();
             }
 
             if (key.matches('b', .{ .ctrl = true })) {
@@ -573,16 +598,6 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
 
             if (key.matches(vaxis.Key.escape, .{}) and self.selection.isActive()) {
                 self.selection.clear();
-                return ctx.consumeAndRedraw();
-            }
-
-            if (key.matches(vaxis.Key.escape, .{}) and
-                self.mirror.isBusy() and
-                self.mirror.state() != .awaiting_approval)
-            {
-                try self.mirror.cancel();
-                self.thinking.stream = null;
-                try self.scheduleTick(ctx);
                 return ctx.consumeAndRedraw();
             }
 
@@ -664,6 +679,16 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
                 }
             }
 
+            if (key.matches(vaxis.Key.escape, .{}) and
+                self.mirror.isBusy() and
+                self.mirror.state() != .awaiting_approval)
+            {
+                try self.mirror.cancel();
+                self.thinking.stream = null;
+                try self.scheduleTick(ctx);
+                return ctx.consumeAndRedraw();
+            }
+
             if (key.matches(vaxis.Key.up, .{})) {
                 if (try self.recall(.back)) {
                     try self.followDraft();
@@ -710,28 +735,6 @@ fn reportStatus(self: *Model) void {
     self.reported = now;
     const app = self.app orelse return;
     bell.report(app, self.environ, now);
-}
-
-/// Compose the draft in `$EDITOR`, and take back what was written.
-fn openEditor(self: *Model, ctx: *vxfw.EventContext) !void {
-    if (self.mirror.isBusy()) return;
-    const app = self.app orelse return;
-    const environ = self.environ orelse return;
-
-    const edited = editor.edit(self.allocator, self.io, app, environ, self.input.text.items) catch |err| {
-        const said = switch (err) {
-            editor.Error.NoEditor => "Set $EDITOR to compose a prompt outside synth",
-            editor.Error.EditorFailed => "The editor exited without saving",
-            else => "Could not open the editor",
-        };
-        try self.notification.show(ctx, .info, said);
-        return;
-    };
-    defer self.allocator.free(edited);
-
-    self.input.clear();
-    try self.input.insertText(edited);
-    try self.followDraft();
 }
 
 /// Hand the terminal back and stop the process, the way ctrl+z does for any

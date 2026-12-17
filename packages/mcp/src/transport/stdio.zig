@@ -247,7 +247,7 @@ test "a message longer than the read buffer comes whole, and its memory is given
     };
     defer stdio.destroy();
 
-    const long = "x" ** (buffer_bytes + 1024);
+    const long = &@as([(buffer_bytes + 1024)]u8, @splat('x'));
     try stdio.send(long);
     try stdio.send("{\"after\":true}");
     try testing.expectEqualStrings(long, try stdio.receive());

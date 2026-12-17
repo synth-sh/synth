@@ -182,7 +182,7 @@ test "params parse as their type, and a bad shape is invalid params" {
 }
 
 test "lines longer than the read buffer come whole, and their memory is given back" {
-    const long = "x" ** (LineReader.retained * 2);
+    const long = &@as([(LineReader.retained * 2)]u8, @splat('x'));
     var source: std.Io.Reader = .fixed("one\r\n\n" ++ long ++ "\ntwo\nlast");
     var limited_buffer: [16]u8 = undefined;
     var limited = source.limited(.unlimited, &limited_buffer);

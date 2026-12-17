@@ -371,7 +371,7 @@ fn captureHeaders(self: *Http, head: std.http.Client.Response.Head, status: std.
 
 fn contains(content_type: ?[]const u8, needle: []const u8) bool {
     const value = content_type orelse return false;
-    return std.ascii.indexOfIgnoreCase(value, needle) != null;
+    return std.ascii.findIgnoreCase(value, needle) != null;
 }
 
 fn copyHeaders(allocator: std.mem.Allocator, headers: []const std.http.Header) ![]std.http.Header {
@@ -600,7 +600,7 @@ test "a buffered body is handed out once and freed on the next call" {
 }
 
 test "a data line longer than a whole message is refused, not mistaken for the end" {
-    const line = "data: " ++ ("x" ** 64) ++ "\n\n";
+    const line = "data: " ++ (&@as([64]u8, @splat('x'))) ++ "\n\n";
     var reader = std.Io.Reader.fixed(line);
 
     try testing.expectError(
@@ -610,7 +610,7 @@ test "a data line longer than a whole message is refused, not mistaken for the e
 }
 
 test "readSseMessage takes a data line longer than the reader's buffer" {
-    const value = "x" ** 4096;
+    const value = &@as([4096]u8, @splat('x'));
     var source = std.Io.Reader.fixed("data: " ++ value ++ "\n\n");
     var buffer: [64]u8 = undefined;
     var reader = source.limited(.unlimited, &buffer);

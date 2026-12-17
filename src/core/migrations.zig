@@ -35,6 +35,7 @@ pub const all = [_]Migration{
     .{ .version = 7, .sql = @embedFile("migrations/007_mcp_auth.sql") },
     .{ .version = 8, .sql = @embedFile("migrations/008_checkpoint.sql") },
     .{ .version = 9, .sql = @embedFile("migrations/009_tool_result_call.sql") },
+    .{ .version = 10, .sql = @embedFile("migrations/010_message_origin.sql") },
 };
 
 /// The version this build writes. Derived, so adding a migration is one edit.
@@ -73,7 +74,7 @@ pub fn userVersion(conn: *zqlite.Conn) !i32 {
 
 pub fn setUserVersion(conn: *zqlite.Conn, version: i32) !void {
     var buf: [64]u8 = undefined;
-    const sql = try std.fmt.bufPrintZ(&buf, "PRAGMA user_version = {d}", .{version});
+    const sql = try std.mem.printSentinel(&buf, "PRAGMA user_version = {d}", .{version}, 0);
     try conn.execNoArgs(sql.ptr);
 }
 

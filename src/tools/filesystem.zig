@@ -1,6 +1,7 @@
 //! File tools: read, write, edit, list, glob, grep.
 
 const std = @import("std");
+const path_util = @import("../core/paths.zig");
 const testing = std.testing;
 
 const files = @import("../core/files.zig");
@@ -29,9 +30,15 @@ const max_line_bytes: usize = 4096;
 /// Bytes examined when deciding whether a file is binary.
 const binary_sniff_bytes: usize = 8192;
 
+pub const Name = enum { read, list, glob, grep, write, edit };
+pub const path_field = "path";
+pub const edits_field = "edits";
+pub const old_text_field = "old";
+pub const new_text_field = "new";
+
 pub const all: []const tool.Tool = &.{
     .{
-        .name = "read",
+        .name = @tagName(Name.read),
         .description = "Read a file from the project. Returns its contents with line numbers. Use offset and limit to page through a large file.",
         .schema =
         \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the project root"},"offset":{"type":"integer","description":"First line to return, 1-based; defaults to 1"},"limit":{"type":"integer","description":"How many lines to return; defaults to 2000"}},"required":["path"]}
@@ -41,7 +48,7 @@ pub const all: []const tool.Tool = &.{
         .parallel = true,
     },
     .{
-        .name = "list",
+        .name = @tagName(Name.list),
         .description = "List files and directories at a path in the project.",
         .schema =
         \\{"type":"object","properties":{"path":{"type":"string","description":"Directory relative to the project root; defaults to the root"}}}
@@ -51,7 +58,7 @@ pub const all: []const tool.Tool = &.{
         .parallel = true,
     },
     .{
-        .name = "glob",
+        .name = @tagName(Name.glob),
         .description = "Find files by path pattern. Supports *, **, ?, [abc] and {a,b}. Ignored files are never returned.",
         .schema =
         \\{"type":"object","properties":{"pattern":{"type":"string","description":"e.g. src/**/*.zig or *.{json,zon}"},"path":{"type":"string","description":"Directory to search under; defaults to the project root"}},"required":["pattern"]}
@@ -61,7 +68,7 @@ pub const all: []const tool.Tool = &.{
         .parallel = true,
     },
     .{
-        .name = "grep",
+        .name = @tagName(Name.grep),
         .description = "Search file contents with a regular expression. Returns matching file:line pairs. Ignored files are never searched.",
         .schema =
         \\{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression: . [] () | * + ? {n,m} ^ $ \\b \\d \\w \\s"},"path":{"type":"string","description":"File or directory to search; defaults to the project root"},"glob":{"type":"string","description":"Only search paths matching this glob, e.g. **/*.zig"},"ignore_case":{"type":"boolean"},"literal":{"type":"boolean","description":"Match the pattern as plain text rather than a regular expression"},"context":{"type":"integer","description":"Lines of context on both sides of each match"},"before":{"type":"integer","description":"Lines of context before each match; overrides context"},"after":{"type":"integer","description":"Lines of context after each match; overrides context"}},"required":["pattern"]}
@@ -71,7 +78,7 @@ pub const all: []const tool.Tool = &.{
         .parallel = true,
     },
     .{
-        .name = "write",
+        .name = @tagName(Name.write),
         .description = "Create or overwrite a file with the given contents.",
         .schema =
         \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}
@@ -79,7 +86,7 @@ pub const all: []const tool.Tool = &.{
         .handler = write,
     },
     .{
-        .name = "edit",
+        .name = @tagName(Name.edit),
         .description = "Replace an exact string in a file. The file must have been read first.",
         .schema =
         \\{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"Exact text to replace; must appear exactly once"},"new":{"type":"string"},"edits":{"type":"array","description":"Several replacements in one file, applied in order. Use instead of old/new.","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}}},"required":["path"]}
@@ -89,7 +96,7 @@ pub const all: []const tool.Tool = &.{
 };
 
 fn read(ctx: Context, input: Input) !Output {
-    const path = input.string("path") orelse
+    const path = input.string(path_field) orelse
         return Output.err(try ctx.allocator.dupe(u8, "read: 'path' is required"));
 
     const offset: usize = @max(1, input.integer("offset") orelse 1);
@@ -102,37 +109,57 @@ fn read(ctx: Context, input: Input) !Output {
     const resolved = resolve(ctx, path) catch |err| return pathError(ctx, path, err);
     defer ctx.allocator.free(resolved);
 
-    const source = readText(ctx, resolved) catch |err| {
+    const content = readPage(ctx, resolved, path, offset, limit) catch |err| {
         return Output.err(try std.fmt.allocPrint(ctx.allocator, "read {s}: {s}", .{ path, @errorName(err) }));
     };
-    defer ctx.allocator.free(source);
+    errdefer ctx.allocator.free(content);
 
     if (std.Io.Dir.cwd().statFile(ctx.io, resolved, .{})) |stat| {
         try ctx.reads.record(ctx.io, resolved, stat.mtime.nanoseconds);
     } else |_| {}
 
-    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-    errdefer out.deinit();
+    return Output.ok(content);
+}
 
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    var number: usize = 1;
-    var shown: usize = 0;
+fn readPage(ctx: Context, resolved: []const u8, path: []const u8, offset: usize, limit: usize) ![]u8 {
+    if (ctx.files) |through| {
+        if (try through.read(through.context, ctx, resolved)) |text| {
+            defer ctx.allocator.free(text);
+            var reader: std.Io.Reader = .fixed(text);
+            return formatPage(ctx.allocator, &reader, path, offset, limit);
+        }
+    }
+
+    const file = try std.Io.Dir.cwd().openFile(ctx.io, resolved, .{ .allow_directory = false });
+    defer file.close(ctx.io);
+    var buffer: [8192]u8 = undefined;
+    var reader = file.reader(ctx.io, &buffer);
+    return formatPage(ctx.allocator, &reader.interface, path, offset, limit) catch |err| switch (err) {
+        error.ReadFailed => reader.err.?,
+        else => |e| e,
+    };
+}
+
+fn formatPage(allocator: std.mem.Allocator, reader: *std.Io.Reader, path: []const u8, offset: usize, limit: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    var prefix: [max_line_bytes]u8 = undefined;
     var total: usize = 0;
-
-    while (lines.next()) |line| : (number += 1) {
+    var shown: usize = 0;
+    while (true) {
         total += 1;
-        if (number < offset) continue;
-        if (shown == limit) continue;
-        try out.writer.print("{d:>5}  {s}\n", .{ number, clip(line) });
-        shown += 1;
+        const show = total >= offset and shown < limit;
+        const line = try readLinePrefix(reader, if (show) &prefix else &.{});
+        if (show) {
+            try out.writer.print("{d:>5}  {s}\n", .{ total, line.text });
+            shown += 1;
+        }
+        if (!line.has_newline) break;
     }
 
     if (shown == 0) {
-        return Output.ok(try std.fmt.allocPrint(
-            ctx.allocator,
-            "{s} has {d} line(s); offset {d} is past the end",
-            .{ path, total, offset },
-        ));
+        return std.fmt.allocPrint(allocator, "{s} has {d} line(s); offset {d} is past the end", .{ path, total, offset });
     }
 
     const last = offset + shown - 1;
@@ -143,7 +170,29 @@ fn read(ctx: Context, input: Input) !Output {
         );
     }
 
-    return Output.ok(try out.toOwnedSlice());
+    return out.toOwnedSlice();
+}
+
+fn readLinePrefix(reader: *std.Io.Reader, prefix: []u8) error{ReadFailed}!struct { text: []const u8, has_newline: bool } {
+    var copied: usize = 0;
+    var visible: usize = 0;
+    while (true) {
+        const chunk = reader.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return .{ .text = prefix[0..visible], .has_newline = false },
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const newline = std.mem.indexOfScalar(u8, chunk, '\n');
+        const part = chunk[0 .. newline orelse chunk.len];
+        if (visible < prefix.len) {
+            const len = @min(part.len, prefix.len - copied);
+            @memcpy(prefix[copied..][0..len], part[0..len]);
+            const trimmed = std.mem.trimEnd(u8, part, "\r");
+            if (trimmed.len != 0) visible = copied + @min(trimmed.len, len);
+            copied += len;
+        }
+        reader.toss(part.len + @intFromBool(newline != null));
+        if (newline != null) return .{ .text = prefix[0..visible], .has_newline = true };
+    }
 }
 
 /// A line as it should appear in output: long enough to be useful, short
@@ -154,7 +203,7 @@ const Replacement = struct { old: []const u8, new: []const u8 };
 /// `old`/`new` pair. Both shapes exist because one edit is the common case and
 /// spelling it as a one-element array reads badly.
 fn collectEdits(arena: std.mem.Allocator, input: Input) ![]const Replacement {
-    if (input.get("edits")) |value| {
+    if (input.get(edits_field)) |value| {
         const items = switch (value) {
             .array => |array| array.items,
             else => return error.EditsMustBeAnArray,
@@ -166,16 +215,16 @@ fn collectEdits(arena: std.mem.Allocator, input: Input) ![]const Replacement {
                 .object => |object| object,
                 else => return error.EditNeedsOldAndNew,
             };
-            const from = fields.get("old") orelse return error.EditNeedsOldAndNew;
-            const to = fields.get("new") orelse return error.EditNeedsOldAndNew;
+            const from = fields.get(old_text_field) orelse return error.EditNeedsOldAndNew;
+            const to = fields.get(new_text_field) orelse return error.EditNeedsOldAndNew;
             if (from != .string or to != .string) return error.EditNeedsOldAndNew;
             slot.* = .{ .old = from.string, .new = to.string };
         }
         return out;
     }
 
-    const from = input.string("old") orelse return &.{};
-    const to = input.string("new") orelse return &.{};
+    const from = input.string(old_text_field) orelse return &.{};
+    const to = input.string(new_text_field) orelse return &.{};
     const out = try arena.alloc(Replacement, 1);
     out[0] = .{ .old = from, .new = to };
     return out;
@@ -194,7 +243,7 @@ fn clip(line: []const u8) []const u8 {
 }
 
 fn list(ctx: Context, input: Input) !Output {
-    const path = input.string("path") orelse ".";
+    const path = input.string(path_field) orelse ".";
 
     const resolved = resolve(ctx, path) catch |err| return pathError(ctx, path, err);
     defer ctx.allocator.free(resolved);
@@ -241,39 +290,36 @@ fn candidates(ctx: Context, scope: []const u8) ![]const []const u8 {
     }
 
     for (everything) |path| {
-        if (!under(path, scope)) continue;
+        if (!path_util.inside(scope, path)) continue;
         try kept.append(ctx.allocator, try ctx.allocator.dupe(u8, path));
     }
     return kept.toOwnedSlice(ctx.allocator);
 }
 
-/// Whether `path` is `scope` itself or something inside it. Compared segment by
-/// segment so `src` does not claim `srcfoo/x.zig`.
-fn under(path: []const u8, scope: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, scope)) return false;
-    if (path.len == scope.len) return true;
-    return path[scope.len] == '/';
+fn scopeOf(root: []const u8, path: []const u8) []const u8 {
+    return std.mem.trimStart(u8, path[root.len..], "/");
 }
 
-/// `path` as the project sees it: relative to the root, with "." meaning all of
-/// it. Errors the same way every other tool does when it escapes the project.
-fn scopeOf(ctx: Context, path: []const u8) ![]const u8 {
-    if (path.len == 0 or std.mem.eql(u8, path, ".")) return "";
-
-    const resolved = try resolve(ctx, path);
-    defer ctx.allocator.free(resolved);
-
-    if (resolved.len <= ctx.project_root.len) return "";
-    return ctx.allocator.dupe(u8, resolved[ctx.project_root.len + 1 ..]);
+fn searchBase(ctx: Context, resolved: []const u8) ![]const u8 {
+    if (path_util.inside(ctx.project_root, resolved)) return ctx.project_root;
+    for (ctx.additional_roots) |root| {
+        if (path_util.inside(root, resolved)) return root;
+    }
+    const stat = try std.Io.Dir.cwd().statFile(ctx.io, resolved, .{});
+    return if (stat.kind == .directory) resolved else std.fs.path.dirname(resolved) orelse resolved;
 }
 
-fn globTool(ctx: Context, input: Input) !Output {
+fn globTool(context: Context, input: Input) !Output {
+    var ctx = context;
     const pattern = input.string("pattern") orelse
         return Output.err(try ctx.allocator.dupe(u8, "glob: 'pattern' is required"));
-    const path = input.string("path") orelse ".";
+    const path = input.string(path_field) orelse ".";
 
-    const scope = scopeOf(ctx, path) catch |err| return pathError(ctx, path, err);
-    defer if (scope.len > 0) ctx.allocator.free(scope);
+    const scope_path = resolve(ctx, path) catch |err| return pathError(ctx, path, err);
+    defer ctx.allocator.free(scope_path);
+    const base = searchBase(ctx, scope_path) catch |err| return pathError(ctx, path, err);
+    ctx.project_root = base;
+    const scope = scopeOf(base, scope_path);
 
     var set: glob.Set = glob.Set.init(ctx.allocator, pattern) catch |err| {
         return Output.err(try std.fmt.allocPrint(
@@ -374,10 +420,11 @@ fn isBinary(source: []const u8) bool {
     return std.mem.indexOfScalar(u8, head, 0) != null;
 }
 
-fn grep(ctx: Context, input: Input) !Output {
+fn grep(context: Context, input: Input) !Output {
+    var ctx = context;
     const pattern = input.string("pattern") orelse
         return Output.err(try ctx.allocator.dupe(u8, "grep: 'pattern' is required"));
-    const path = input.string("path") orelse ".";
+    const path = input.string(path_field) orelse ".";
     const ignore_case = input.boolean("ignore_case") orelse false;
     const literal = input.boolean("literal") orelse false;
 
@@ -385,8 +432,11 @@ fn grep(ctx: Context, input: Input) !Output {
     const before = window(input.integer("before") orelse shared);
     const after = window(input.integer("after") orelse shared);
 
-    const scope = scopeOf(ctx, path) catch |err| return pathError(ctx, path, err);
-    defer if (scope.len > 0) ctx.allocator.free(scope);
+    const scope_path = resolve(ctx, path) catch |err| return pathError(ctx, path, err);
+    defer ctx.allocator.free(scope_path);
+    const base = searchBase(ctx, scope_path) catch |err| return pathError(ctx, path, err);
+    ctx.project_root = base;
+    const scope = scopeOf(base, scope_path);
 
     var matcher = Matcher.init(ctx.allocator, pattern, literal, ignore_case) catch |err| {
         return Output.err(try std.fmt.allocPrint(
@@ -482,7 +532,7 @@ fn grep(ctx: Context, input: Input) !Output {
 }
 
 fn write(ctx: Context, input: Input) !Output {
-    const path = input.string("path") orelse
+    const path = input.string(path_field) orelse
         return Output.err(try ctx.allocator.dupe(u8, "write: 'path' is required"));
     const content = input.string("content") orelse
         return Output.err(try ctx.allocator.dupe(u8, "write: 'content' is required"));
@@ -502,7 +552,7 @@ fn write(ctx: Context, input: Input) !Output {
 }
 
 fn edit(ctx: Context, input: Input) !Output {
-    const path = input.string("path") orelse
+    const path = input.string(path_field) orelse
         return Output.err(try ctx.allocator.dupe(u8, "edit: 'path' is required"));
     var arena_state: std.heap.ArenaAllocator = .init(ctx.allocator);
     defer arena_state.deinit();
@@ -745,10 +795,11 @@ test "grep finds matches and reports misses" {
 }
 
 test "a scope is compared segment by segment" {
-    try testing.expect(under("src/main.zig", "src"));
-    try testing.expect(under("src", "src"));
-    try testing.expect(!under("srcfoo/main.zig", "src"));
-    try testing.expect(!under("other/src/main.zig", "src"));
+    try testing.expect(path_util.inside("src", "src/main.zig"));
+    try testing.expect(path_util.inside("src", "src"));
+    try testing.expect(!path_util.inside("src", "srcfoo/main.zig"));
+    try testing.expect(!path_util.inside("src", "other/src/main.zig"));
+    try testing.expectEqualStrings("src/main.zig", scopeOf("/", "/src/main.zig"));
 }
 
 test "read pages through a file with offset and limit" {
@@ -781,6 +832,30 @@ test "read pages through a file with offset and limit" {
     const past = try fixture.call(read, "{\"path\":\"big.txt\",\"offset\":9000}");
     defer testing.allocator.free(past.content);
     try testing.expect(std.mem.indexOf(u8, past.content, "past the end") != null);
+}
+
+test "read pages through a large file and clips lines spanning buffers" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    const body = try testing.allocator.alloc(u8, 1300 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    const tail = "\r\nsecond\r\nlast";
+    @memcpy(body[body.len - tail.len ..], tail);
+    try fixture.writeFile("ci.log", body);
+
+    const first = try fixture.call(read, "{\"path\":\"ci.log\",\"limit\":1}");
+    defer testing.allocator.free(first.content);
+    try testing.expect(!first.is_error);
+    try testing.expectEqualStrings("    1  ", first.content[0..7]);
+    try testing.expectEqualStrings(body[0..max_line_bytes], first.content[7..][0..max_line_bytes]);
+    try testing.expectEqualStrings("\n\n... 2 more line(s). Read on with offset 2.\n", first.content[7 + max_line_bytes ..]);
+
+    const rest = try fixture.call(read, "{\"path\":\"ci.log\",\"offset\":2,\"limit\":2}");
+    defer testing.allocator.free(rest.content);
+    try testing.expect(!rest.is_error);
+    try testing.expectEqualStrings("    2  second\n    3  last\n", rest.content);
 }
 
 test "glob finds files by pattern and stays inside the path given" {

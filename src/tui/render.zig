@@ -23,6 +23,7 @@ const recap = @import("../agent/recap.zig");
 const ask_user = @import("../tools/ask.zig");
 const pkg = @import("pkg");
 const Input = @import("input.zig");
+const ListPicker = @import("list_picker.zig");
 const markdown = @import("markdown.zig");
 const Selection = @import("selection.zig");
 const transcript_map = @import("transcript_map.zig");
@@ -35,7 +36,9 @@ const welcome = @import("welcome.zig");
 
 pub fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Model = @ptrCast(@alignCast(ptr));
-    return draw(self, ctx);
+    const surface = try draw(self, ctx);
+    self.retired_widgets.afterDraw();
+    return surface;
 }
 
 pub fn draw(self: *Model, ctx: vxfw.DrawContext) !vxfw.Surface {
@@ -194,14 +197,16 @@ pub fn draw(self: *Model, ctx: vxfw.DrawContext) !vxfw.Surface {
         root.cursor = dialog.cursor;
     }
 
-    if (try self.effort_picker.draw(ctx, self.plainWidget(), max)) |dialog| {
-        dialog_open = true;
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = dialog.origin.row, .col = dialog.origin.col },
-            .surface = dialog.surface,
-            .z_index = 3,
-        });
-        try self.selection.addRegion(regionOf(children.items[children.items.len - 1]));
+    for ([_]*ListPicker{ &self.effort_picker, &self.review_picker }) |picker| {
+        if (try picker.draw(ctx, self.plainWidget(), max)) |dialog| {
+            dialog_open = true;
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = dialog.origin.row, .col = dialog.origin.col },
+                .surface = dialog.surface,
+                .z_index = 3,
+            });
+            try self.selection.addRegion(regionOf(children.items[children.items.len - 1]));
+        }
     }
 
     if (try self.theme_picker.draw(ctx, self.plainWidget(), max)) |dialog| {
@@ -1039,6 +1044,7 @@ pub fn drawApproval(self: *Model, ctx: vxfw.DrawContext, width: u16) !vxfw.Surfa
         .name = call.name,
         .description = self.mirror.status.pending_description,
         .arguments = call.arguments,
+        .prepared_action = call.prepared_action,
         .project = self.projectLabel(),
         .proposals = self.mirror.status.pending_proposals,
         .width = width,

@@ -7,6 +7,10 @@ const builtin = @import("builtin");
 const pkg = @import("pkg");
 const Hooks = @import("hooks.zig");
 const Database = @import("database.zig");
+const paths = @import("paths.zig");
+
+pub const ModelPolicy = @import("model_policy.zig");
+const ModelClass = @import("model_class.zig");
 
 const Config = @This();
 
@@ -14,7 +18,7 @@ const Config = @This();
 /// debug build looks in the working directory, so a dev checkout does not read
 /// the installed config. Owned by the caller.
 pub fn defaultPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
-    if (builtin.mode == .Debug) return allocator.dupe(u8, "config.json");
+    if (builtin.mode == .debug) return allocator.dupe(u8, "config.json");
     const base = env.get("XDG_CONFIG_HOME") orelse blk: {
         const home = env.get("HOME") orelse return error.NoHome;
         break :blk try std.fs.path.join(allocator, &.{ home, ".config" });
@@ -33,7 +37,7 @@ pub fn defaultDatabasePath(allocator: std.mem.Allocator, env: *std.process.Envir
 /// state the program writes lives. A debug build keeps it in the working
 /// directory. Owned by the caller.
 pub fn dataPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map, file: []const u8) ![]u8 {
-    if (builtin.mode == .Debug) return allocator.dupe(u8, file);
+    if (builtin.mode == .debug) return allocator.dupe(u8, file);
     const base = env.get("XDG_DATA_HOME") orelse blk: {
         const home = env.get("HOME") orelse return error.NoHome;
         break :blk try std.fs.path.join(allocator, &.{ home, ".local", "share" });
@@ -46,7 +50,7 @@ pub fn dataPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map, fil
 /// for secrets, which the agent's own tools may read there without asking.
 /// A debug build uses `<name>-dev` so it does not share a release build's.
 pub fn privateDataPath(allocator: std.mem.Allocator, env: *std.process.Environ.Map, file: []const u8) ![]u8 {
-    const dir = if (builtin.mode == .Debug) pkg.name ++ "-dev" else pkg.name;
+    const dir = if (builtin.mode == .debug) pkg.name ++ "-dev" else pkg.name;
     const base = env.get("XDG_DATA_HOME") orelse blk: {
         const home = env.get("HOME") orelse return error.NoHome;
         break :blk try std.fs.path.join(allocator, &.{ home, ".local", "share" });
@@ -112,6 +116,8 @@ think: bool = true,
 auto_approve_safe_commands: bool = true,
 /// Who decides a call that would otherwise stop for approval.
 approvals: Approvals = .ask,
+model_requests: ModelPolicy.Policy = .{},
+model_classes: []const ModelClass.Class = &.{},
 /// How long one turn may run, and what it may spend, before the loop gives up
 /// on it. Zero turns either off. Null means the built-in default: what a
 /// runaway turn costs is the loop's business, not this file's.
@@ -137,7 +143,9 @@ skill_paths: []const []const u8 = &.{},
 /// be repeating its shape. Borrowed from this config's arena.
 mcp: ?std.json.Value = null,
 hooks: Hooks.Set = .{},
+hook_state_path: ?[]const u8 = null,
 hook_timeout_ms: u64 = Hooks.default_timeout_ms,
+temp_root: []const u8 = paths.default_temp_root,
 /// What a startup prune is allowed to throw away.
 prune: Database.Policy = .{ .shed_after_days = 30 },
 /// When a finished turn rings the terminal bell.
@@ -167,6 +175,8 @@ const File = struct {
     think: ?bool = null,
     auto_approve_safe_commands: ?bool = null,
     approvals: ?Approvals = null,
+    model_requests: ?std.json.Value = null,
+    model_classes: ?[]const ModelClass.Class = null,
     debug_log: ?[]const u8 = null,
     max_turn_ms: ?i64 = null,
     max_turn_tokens: ?u64 = null,
@@ -176,7 +186,7 @@ const File = struct {
     web: ?struct {
         search_api_key: ?[]const u8 = null,
     } = null,
-    hooks: ?Hooks.File = null,
+    hooks: ?std.json.Value = null,
     hook_timeout_ms: ?u64 = null,
     prune: ?struct {
         delete_after_days: ?u32 = null,
@@ -265,9 +275,11 @@ pub fn load(
     errdefer self.arena.deinit();
 
     self.database_path = try self.arena.allocator().dupe(u8, db_path);
-    self.path = try self.arena.allocator().dupe(u8, path);
-    try self.applyFile(io, path);
+    self.path = try std.fs.path.resolve(self.arena.allocator(), &.{path});
+    try self.applyFile(io, self.path);
     try self.applyEnv(env);
+    self.hook_state_path = privateDataPath(self.arena.allocator(), env, "hook-trust.json") catch null;
+    self.temp_root = try self.arena.allocator().dupe(u8, paths.tempRoot(env));
 
     return self;
 }
@@ -295,8 +307,16 @@ fn applyFile(self: *Config, io: std.Io, path: []const u8) !void {
     if (parsed.max_stall_ms) |value| self.max_stall_ms = value;
     if (parsed.skill_paths) |value| self.skill_paths = value;
     if (parsed.mcp) |value| self.mcp = value;
-    if (parsed.hooks) |value| self.hooks = value.set();
-    if (parsed.hook_timeout_ms) |value| self.hook_timeout_ms = value;
+    if (parsed.model_requests) |value| {
+        self.model_requests = try std.json.parseFromValueLeaky(ModelPolicy.Policy, arena, value, .{});
+        try self.model_requests.validate();
+    }
+    if (parsed.model_classes) |value| self.model_classes = value;
+    if (parsed.hooks) |value| self.hooks = try Hooks.parse(arena, value, path);
+    if (parsed.hook_timeout_ms) |value| {
+        try Hooks.validTimeout(value);
+        self.hook_timeout_ms = value;
+    }
 
     if (parsed.web) |web| {
         if (web.search_api_key) |value| self.search_api_key = value;
@@ -549,6 +569,35 @@ test "approvals are read from the file" {
     try testing.expectEqual(Approvals.auto, config.approvals);
 }
 
+test "review models are read per provider, and an empty one or an unknown provider is refused" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "config.json" });
+    defer testing.allocator.free(path);
+
+    var config: Config = .{ .arena = .init(testing.allocator) };
+    defer config.deinit();
+    try testing.expectEqual(null, config.model_requests.reviewerModel("chatgpt"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_requests\":{\"reviewer_models\":{\"chatgpt\":\"gpt-5.4-mini\",\"copilot\":\"claude-haiku-5.5\"}}}" });
+    try config.applyFile(io, path);
+    try testing.expectEqualStrings("gpt-5.4-mini", config.model_requests.reviewerModel("chatgpt").?);
+    try testing.expectEqualStrings("claude-haiku-5.5", config.model_requests.reviewerModel("copilot").?);
+    try testing.expectEqual(null, config.model_requests.reviewerModel("ollama"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_requests\":{\"reviewer_models\":{\"chatgpt\":\"\"}}}" });
+    try testing.expectError(error.InvalidReviewerModel, config.applyFile(io, path));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_requests\":{\"reviewer_models\":{\"chatpgt\":\"gpt-5.4-mini\"}}}" });
+    try testing.expectError(error.UnknownReviewerProvider, config.applyFile(io, path));
+}
+
 test "lifecycle hooks are read from the file" {
     const testing = std.testing;
     const io = testing.io;
@@ -562,7 +611,7 @@ test "lifecycle hooks are read from the file" {
     defer testing.allocator.free(path);
 
     const source =
-        \\{"hook_timeout_ms":5000,"hooks":{"PreToolUse":[{"matcher":"bash","command":"./check.sh"}]}}
+        \\{"hook_timeout_ms":5000,"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"command":"./check.sh"}]}]}}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = source });
 

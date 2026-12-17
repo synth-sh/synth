@@ -415,10 +415,10 @@ pub const Update = union(enum) {
         try jws.objectField("sessionUpdate");
         try jws.write(@tagName(self));
         switch (self) {
-            inline else => |payload| inline for (std.meta.fields(@TypeOf(payload))) |member| {
-                const value = @field(payload, member.name);
-                if (@typeInfo(member.type) != .optional or value != null) {
-                    try jws.objectField(member.name);
+            inline else => |payload| inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names, @typeInfo(@TypeOf(payload)).@"struct".field_types) |field_name, field_type| {
+                const value = @field(payload, field_name);
+                if (@typeInfo(field_type) != .optional or value != null) {
+                    try jws.objectField(field_name);
                     try jws.write(value);
                 }
             },
