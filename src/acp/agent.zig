@@ -2509,6 +2509,7 @@ const Session = struct {
         loop.provider = try providers.connect(entry, where, key, model);
         loop.backend = providers.backend;
         self.stack.runner.backend = providers.backend;
+        self.stack.titler.backend = providers.backend;
         try loop.setModel(loop.provider.model);
         if (entry.host_editable) if (at) |host| {
             db.setProviderHost(entry.id, host) catch |err| self.notice(.warning, "Could not remember the host: {s}", .{@errorName(err)});
