@@ -135,7 +135,7 @@ pub fn database(init_process: std.process.Init, sub: cli.Command.Db) !void {
 fn dbStatus(ctx: *Context, out: *std.Io.Writer) !void {
     const found = try ctx.db.stats();
     var size: [humanize.bytes_len]u8 = undefined;
-    var when: [humanize.duration_bytes]u8 = undefined;
+    var when: [humanize.ago_bytes]u8 = undefined;
 
     try out.print("{s}\n\n", .{ctx.config.database_path});
 
@@ -152,9 +152,9 @@ fn dbStatus(ctx: *Context, out: *std.Io.Writer) !void {
 
     const now = ctx.db.nowMs();
     if (found.oldest_ms) |oldest| {
-        try out.print("  {s:<16}{s} ago\n", .{
+        try out.print("  {s:<16}{s}\n", .{
             "oldest session",
-            humanize.duration(&when, @intCast(@max(0, now - oldest))),
+            humanize.ago(&when, @intCast(@max(0, now - oldest))),
         });
     }
 

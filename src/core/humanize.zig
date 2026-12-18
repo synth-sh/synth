@@ -30,22 +30,39 @@ pub fn duration(buffer: []u8, ms: u64) []const u8 {
 /// Longest string `ago` can produce, so callers can size a buffer.
 pub const ago_bytes = 24;
 
-/// How long ago something was, coarsely: `just now`, `5m ago`, `3h ago`,
-/// `12d ago`.
+/// An elapsed age in whole units, approximating months as 30 days and years as 365.
 pub fn ago(buffer: []u8, ms: u64) []const u8 {
     std.debug.assert(buffer.len >= ago_bytes);
-    if (ms < std.time.ms_per_min) return "just now";
-    if (ms < std.time.ms_per_hour) return std.fmt.bufPrint(buffer, "{d}m ago", .{ms / std.time.ms_per_min}) catch unreachable;
-    if (ms < std.time.ms_per_day) return std.fmt.bufPrint(buffer, "{d}h ago", .{ms / std.time.ms_per_hour}) catch unreachable;
-    return std.fmt.bufPrint(buffer, "{d}d ago", .{ms / std.time.ms_per_day}) catch unreachable;
+    const units = [_]struct { ms: u64, name: []const u8 }{
+        .{ .ms = 365 * std.time.ms_per_day, .name = "year" },
+        .{ .ms = 30 * std.time.ms_per_day, .name = "month" },
+        .{ .ms = std.time.ms_per_day, .name = "day" },
+        .{ .ms = std.time.ms_per_hour, .name = "hour" },
+        .{ .ms = std.time.ms_per_min, .name = "minute" },
+    };
+    for (units) |unit| {
+        const count = ms / unit.ms;
+        if (count == 0) continue;
+        return std.fmt.bufPrint(buffer, "{d} {s}{s} ago", .{ count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
+    }
+    return "just now";
 }
 
 test "ago rounds down to the largest whole unit" {
     var buffer: [ago_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("just now", ago(&buffer, 59 * std.time.ms_per_s));
-    try std.testing.expectEqualStrings("5m ago", ago(&buffer, 5 * std.time.ms_per_min + 59 * std.time.ms_per_s));
-    try std.testing.expectEqualStrings("23h ago", ago(&buffer, std.time.ms_per_day - 1));
-    try std.testing.expectEqualStrings("12d ago", ago(&buffer, 12 * std.time.ms_per_day));
+    try std.testing.expectEqualStrings("just now", ago(&buffer, std.time.ms_per_min - 1));
+    try std.testing.expectEqualStrings("1 minute ago", ago(&buffer, std.time.ms_per_min));
+    try std.testing.expectEqualStrings("5 minutes ago", ago(&buffer, 6 * std.time.ms_per_min - 1));
+    try std.testing.expectEqualStrings("5 hours ago", ago(&buffer, 5 * std.time.ms_per_hour));
+    try std.testing.expectEqualStrings("23 hours ago", ago(&buffer, std.time.ms_per_day - 1));
+    try std.testing.expectEqualStrings("1 day ago", ago(&buffer, std.time.ms_per_day));
+    try std.testing.expectEqualStrings("5 days ago", ago(&buffer, 5 * std.time.ms_per_day));
+    try std.testing.expectEqualStrings("29 days ago", ago(&buffer, 30 * std.time.ms_per_day - 1));
+    try std.testing.expectEqualStrings("1 month ago", ago(&buffer, 30 * std.time.ms_per_day));
+    try std.testing.expectEqualStrings("5 months ago", ago(&buffer, 150 * std.time.ms_per_day));
+    try std.testing.expectEqualStrings("12 months ago", ago(&buffer, 365 * std.time.ms_per_day - 1));
+    try std.testing.expectEqualStrings("1 year ago", ago(&buffer, 365 * std.time.ms_per_day));
+    try std.testing.expectEqualStrings("5 years ago", ago(&buffer, 5 * 365 * std.time.ms_per_day));
 }
 
 /// Longest string `bytes` can produce, so callers can size a buffer.
