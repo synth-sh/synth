@@ -1402,12 +1402,12 @@ fn pruneInner(self: *Database, policy: Policy, now_ms: i64, apply: bool) !Pruned
 
     if (policy.shed_after_days > 0) {
         const cutoff = now_ms - dayMs(policy.shed_after_days);
-        // An allowlist, aged by the parent: a child's own clock stops on landing.
+        // Correlating from blob avoids repeated seeks into its payload-heavy primary key.
         const scope = "FROM blob WHERE kind IN ('reasoning', 'tool_result', '" ++ provider_state_blob ++ "')" ++
-            " AND message_id IN (SELECT m.id FROM message m" ++
+            " AND EXISTS (SELECT 1 FROM message m" ++
             " JOIN session s ON m.session_id = s.id" ++
             " LEFT JOIN session p ON s.parent_session_id = p.id" ++
-            " WHERE coalesce(p.updated_at, s.updated_at) < ?)";
+            " WHERE m.id = blob.message_id AND coalesce(p.updated_at, s.updated_at) < ?)";
         if (try self.conn.row("SELECT count(*), coalesce(sum(length(body)), 0) " ++ scope, .{cutoff})) |row| {
             defer row.deinit();
             out.blobs_dropped = @intCast(row.int(0));
@@ -1741,11 +1741,16 @@ test "shedding drops stored payloads but keeps the transcript" {
     var db = try agedFixture(&tmp, &.{ 1, 100 });
     defer db.deinit();
 
-    const done = try db.prune(.{ .shed_after_days = 30 }, db.nowMs());
+    const policy: Policy = .{ .shed_after_days = 30 };
+    const now = db.nowMs();
+    const preview = try db.prunePreview(policy, now);
+    try testing.expectEqual(@as(u64, 0), preview.sessions_deleted);
+    try testing.expectEqual(@as(u64, 2), preview.blobs_dropped);
+    try testing.expectEqual(@as(u64, "the whole of a long result".len + "some thinking".len), preview.bytes_freed);
+    try testing.expectEqual(@as(i64, 6), try countOf(&db, "SELECT count(*) FROM blob"));
 
-    try testing.expectEqual(@as(u64, 0), done.sessions_deleted);
-    try testing.expectEqual(@as(u64, 2), done.blobs_dropped);
-    try testing.expect(done.bytes_freed > 0);
+    const done = try db.prune(policy, now);
+    try testing.expectEqual(preview, done);
 
     // Both sessions and both transcripts survive; only the old one's blobs go.
     try testing.expectEqual(@as(i64, 2), try countOf(&db, "SELECT count(*) FROM session"));
