@@ -792,7 +792,7 @@ fn probeStep(
         bold,
         label,
         reset,
-        @intFromEnum(status),
+        @backingInt(status),
         status.phrase() orelse "",
         dim,
         content_type,

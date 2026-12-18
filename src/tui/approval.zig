@@ -86,7 +86,7 @@ fn reachIndex(self: *const Approval, proposals: []const Loop.Proposal) usize {
     if (self.reach) |index| return @min(index, proposals.len - 1);
     var index: usize = 0;
     for (proposals, 0..) |candidate, i| {
-        if (@intFromEnum(candidate.breadth) <= @intFromEnum(permission.Breadth.subcommand)) index = i;
+        if (@backingInt(candidate.breadth) <= @backingInt(permission.Breadth.subcommand)) index = i;
     }
     return index;
 }
