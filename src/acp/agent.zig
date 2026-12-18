@@ -1047,9 +1047,11 @@ fn settleCall(self: *Agent, inbound: *Inbound) bool {
     if (id != .number) return false;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const entry = self.calls.fetchRemove(id.number) orelse return false;
-    entry.value.reply = inbound;
-    entry.value.done.set(self.io);
+    const call = self.calls.get(id.number) orelse return false;
+    if (call.connection != inbound.connection) return false;
+    _ = self.calls.remove(id.number);
+    call.reply = inbound;
+    call.done.set(self.io);
     return true;
 }
 
@@ -1776,7 +1778,12 @@ const Session = struct {
         };
 
         const loop = &self.stack.loop;
-        if (!loop.isBusy()) try self.configureBrowser(if (connection.browser) connection.serial else null);
+        const client = if (connection.browser) connection.serial else null;
+        if (loop.isBusy()) {
+            if (client != self.browser_client) return error.Busy;
+        } else {
+            try self.configureBrowser(client);
+        }
         if (std.mem.startsWith(u8, text.items, "/") and try self.slashCommand(arena, text.items, &attachments, images.items)) return;
         const extras: Loop.Extras = .{ .attachments = attachments.items, .images = images.items };
         if (!try loop.steer(text.items, extras)) try loop.submit(text.items, extras);
@@ -4208,6 +4215,14 @@ test "browser tools follow the prompting client and route only to its connection
         const turn = try desktop.prompt(id, "inspect network");
         const call = try desktop.awaitMethod(synth.method.browser);
         try testing.expectEqualStrings("network", call.params.?.object.get("operation").?.string);
+        try other.answer(call.id.?, browser.Result{ .content = "wrong client" });
+        const steering = try other.prompt(id, "inspect network");
+        try testing.expectEqualStrings("finish the turn first", (try other.expectError(steering)).message);
+        {
+            fixture.agent.mutex.lockUncancelable(testing.io);
+            defer fixture.agent.mutex.unlock(testing.io);
+            try testing.expect(fixture.agent.calls.contains(call.id.?.number));
+        }
         try desktop.answer(call.id.?, browser.Result{ .content = "page timing" });
         try testing.expectEqual(protocol.StopReason.end_turn, try desktop.stopReason(turn));
         try testing.expectEqual(initial + @typeInfo(browser.Operation).@"enum".field_names.len, stack.registry.tools.count());
