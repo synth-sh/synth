@@ -44,6 +44,7 @@ const SignInTask = @import("../provider/sign_in.zig");
 const SignOutTask = @import("../provider/chatgpt_sign_out.zig");
 const Provider = @import("../provider/provider.zig");
 const mcp_tools = @import("../tools/mcp.zig");
+const browser = @import("browser.zig");
 const skill_tool = @import("../tools/skill.zig");
 const shell = @import("../tools/shell.zig");
 const tool = @import("../tools/tool.zig");
@@ -113,6 +114,7 @@ calls: std.AutoHashMapUnmanaged(i64, *ClientCall) = .empty,
 /// Prompts answered when the turn they started or steered ends.
 prompts: std.ArrayList(Prompting) = .empty,
 next_id: i64 = 1,
+next_connection_id: u64 = 1,
 /// Says this process hosts the live session.
 lock: ?SessionLock = null,
 
@@ -146,6 +148,8 @@ fn add(self: *Agent, input: std.Io.File, output: std.Io.File, guest: bool) !void
     try self.connections.ensureUnusedCapacity(self.allocator, 1);
     const connection = try Connection.create(self, input, output);
     connection.guest = guest;
+    connection.serial = self.next_connection_id;
+    self.next_connection_id += 1;
     self.connections.appendAssumeCapacity(connection);
 }
 
@@ -337,7 +341,7 @@ fn perform(self: *Agent, connection: *Connection, id: ?rpc.Id, method: []const u
     }
     if (eql(u8, method, protocol.method.session_prompt)) {
         const request = try rpc.parse(protocol.Prompt, arena, params);
-        try (try self.sessionFor(request.sessionId)).prompt(arena, request.prompt);
+        try (try self.sessionFor(request.sessionId)).prompt(arena, connection, request.prompt);
         const owned = try Prompting.init(self.allocator, connection, asked);
         self.prompts.append(self.allocator, owned) catch |err| {
             var unsent = owned;
@@ -493,6 +497,7 @@ fn initialize(self: *Agent, connection: *Connection, id: rpc.Id, request: protoc
         connection.writes_files = fs.writeTextFile;
     }
     connection.terminals = request.clientCapabilities.terminal;
+    connection.browser = if (asked) |hello| hello.browser else false;
     connection.notices = request.clientCapabilities.session.notices != null;
     connection.compactions = request.clientCapabilities.session.compaction != null;
     connection.reply(id, protocol.Initialized{
@@ -1046,9 +1051,11 @@ fn settleCall(self: *Agent, inbound: *Inbound) bool {
     if (id != .number) return false;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const entry = self.calls.fetchRemove(id.number) orelse return false;
-    entry.value.reply = inbound;
-    entry.value.done.set(self.io);
+    const call = self.calls.get(id.number) orelse return false;
+    if (call.connection != inbound.connection) return false;
+    _ = self.calls.remove(id.number);
+    call.reply = inbound;
+    call.done.set(self.io);
     return true;
 }
 
@@ -1081,11 +1088,32 @@ fn offering(self: *Agent, comptime offer: Offer) ?*Connection {
 /// Put `method` to `connection` from a tool's thread and wait for the reply,
 /// which the caller destroys. A call given up on is taken back.
 fn callClient(self: *Agent, ctx: tool.Context, connection: *Connection, method: []const u8, params: anytype) !*Inbound {
-    var call: ClientCall = .{ .connection = connection };
+    return self.callTarget(ctx, .{ .connection = connection }, method, params);
+}
+
+const ClientTarget = union(enum) {
+    connection: *Connection,
+    browser: u64,
+};
+
+fn resolveTarget(self: *Agent, target: ClientTarget) ?*Connection {
+    for (self.connections.items) |connection| {
+        if (connection.finished.load(.acquire)) continue;
+        switch (target) {
+            .connection => |wanted| if (connection == wanted) return connection,
+            .browser => |serial| if (connection.serial == serial) return connection,
+        }
+    }
+    return null;
+}
+
+fn callTarget(self: *Agent, ctx: tool.Context, target: ClientTarget, method: []const u8, params: anytype) !*Inbound {
+    var call: ClientCall = undefined;
     const id = blk: {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (std.mem.indexOfScalar(*Connection, self.connections.items, connection) == null) return error.ClientGone;
+        const connection = self.resolveTarget(target) orelse return error.ClientGone;
+        call = .{ .connection = connection };
         const id = self.next_id;
         self.next_id += 1;
         try self.calls.put(self.allocator, id, &call);
@@ -1100,7 +1128,7 @@ fn callClient(self: *Agent, ctx: tool.Context, connection: *Connection, method: 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (!self.calls.remove(id)) continue;
-        connection.notify(protocol.method.cancel_request, protocol.CancelRequest{ .requestId = .{ .integer = id } });
+        call.connection.notify(protocol.method.cancel_request, protocol.CancelRequest{ .requestId = .{ .integer = id } });
         return error.Canceled;
     }
     const reply = call.reply orelse return error.ClientGone;
@@ -1216,6 +1244,7 @@ const Connection = struct {
     /// Came in on the session's socket, rather than being the client that
     /// started the agent.
     guest: bool = false,
+    serial: u64 = 0,
     /// Set by `initialize`. Session's thread only.
     dialect: ?Dialect = null,
     /// Opened or loaded the session, so it can be put what the session asks.
@@ -1228,6 +1257,7 @@ const Connection = struct {
     reads_files: bool = false,
     writes_files: bool = false,
     terminals: bool = false,
+    browser: bool = false,
     /// Shows `notice` updates.
     notices: bool = false,
     /// Follows compactions through `compaction_update`.
@@ -1465,6 +1495,7 @@ const Session = struct {
     /// The terminal each call ran in, for those a client ran. Guarded by the
     /// agent's `mutex`: tools note them from their own threads.
     terminals: std.AutoHashMapUnmanaged(Place, []u8) = .empty,
+    browser_client: ?u64 = null,
     /// The reply they have been streamed so far, which the message it lands
     /// as is told after.
     told_text: std.ArrayList(u8) = .empty,
@@ -1748,7 +1779,7 @@ const Session = struct {
 
     /// Start a turn on `blocks`, or steer the one running. A prompt of
     /// `/skill args` runs that skill, and `/compact` compacts.
-    fn prompt(self: *Session, arena: std.mem.Allocator, blocks: []const std.json.Value) !void {
+    fn prompt(self: *Session, arena: std.mem.Allocator, connection: *const Connection, blocks: []const std.json.Value) !void {
         var text: std.ArrayList(u8) = .empty;
         var attachments: std.ArrayList(mention.Attachment) = .empty;
         var images: std.ArrayList([]const u8) = .empty;
@@ -1763,10 +1794,47 @@ const Session = struct {
             .other => {},
         };
 
+        const loop = &self.stack.loop;
+        const client = if (connection.browser) connection.serial else null;
+        if (loop.isBusy()) {
+            if (client != self.browser_client) return error.Busy;
+        } else {
+            try self.configureBrowser(client);
+        }
         if (std.mem.startsWith(u8, text.items, "/") and try self.slashCommand(arena, text.items, &attachments, images.items)) return;
         const extras: Loop.Extras = .{ .attachments = attachments.items, .images = images.items };
-        const loop = &self.stack.loop;
         if (!try loop.steer(text.items, extras)) try loop.submit(text.items, extras);
+    }
+
+    fn configureBrowser(self: *Session, client: ?u64) !void {
+        if (self.browser_client == null and client != null) {
+            try browser.install(&self.stack.registry, self, runBrowser);
+            errdefer browser.remove(&self.stack.registry);
+            try self.stack.loop.refreshTools();
+        } else if (self.browser_client != null and client == null) {
+            browser.remove(&self.stack.registry);
+            errdefer browser.install(&self.stack.registry, self, runBrowser) catch {};
+            try self.stack.loop.refreshTools();
+        }
+        self.browser_client = client;
+    }
+
+    fn runBrowser(ctx: tool.Context, operation: browser.Operation, arguments: std.json.Value) !tool.Output {
+        const self: *Session = @ptrCast(@alignCast(ctx.userdata.?));
+        const serial = self.browser_client orelse return error.ClientGone;
+        const reply = self.agent.callTarget(ctx, .{ .browser = serial }, synth.method.browser, .{
+            .sessionId = self.handle,
+            .operation = operation,
+            .arguments = arguments,
+        }) catch |err| switch (err) {
+            error.ClientGone => return tool.Output.err(try ctx.allocator.dupe(u8, "The Synth Desktop browser is disconnected.")),
+            error.Canceled => return if (ctx.outOfTime()) error.Timeout else error.Canceled,
+            else => return err,
+        };
+        defer reply.destroy();
+        const result = try rpc.parse(browser.Result, reply.arena.allocator(), reply.message.result);
+        const content = try ctx.allocator.dupe(u8, result.content);
+        return .{ .content = content, .is_error = result.isError };
     }
 
     const DirectoryAction = enum { change, add };
@@ -2468,6 +2536,7 @@ const Session = struct {
         loop.provider = try providers.connect(entry, where, key, model);
         loop.backend = providers.backend;
         self.stack.runner.backend = providers.backend;
+        self.stack.titler.backend = providers.backend;
         try loop.setModel(loop.provider.model);
         if (entry.host_editable) if (at) |host| {
             db.setProviderHost(entry.id, host) catch |err| self.notice(.warning, "Could not remember the host: {s}", .{@errorName(err)});
@@ -2929,6 +2998,14 @@ pub const Script = struct {
         if (last != null and last.?.role == .tool) return .{ .text = try allocator.dupe(u8, "done") };
 
         const calls = try allocator.alloc(Conversation.ToolCall, 1);
+        if (last != null and std.mem.eql(u8, last.?.text, "inspect network")) {
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "network-1"),
+                .name = try allocator.dupe(u8, "browser_network"),
+                .arguments = try allocator.dupe(u8, "{}"),
+            };
+            return .{ .text = try allocator.dupe(u8, ""), .tool_calls = calls };
+        }
         if (last != null and std.mem.eql(u8, last.?.text, "ask me")) {
             calls[0] = .{
                 .id = try allocator.dupe(u8, "call-1"),
@@ -4229,4 +4306,64 @@ test "session list cursors page through equal timestamps and stay within their p
     const remaining = try client.request(protocol.method.session_list, protocol.ListSessions{ .cursor = global.nextCursor.? });
     const global_tail = try rpc.parse(protocol.SessionList, arena, try client.expectResult(remaining));
     try testing.expectEqual(@as(usize, 4), global_tail.sessions.len);
+}
+
+test "browser tools follow the prompting client and route only to its connection" {
+    const fixture = try Fixture.create();
+    defer fixture.destroy();
+    const other = try fixture.connect();
+    defer other.close();
+    try other.initialize(true);
+    const desktop = try fixture.connect();
+    var connected = true;
+    defer if (connected) desktop.close();
+    const hello = try desktop.request(protocol.method.initialize, protocol.Initialize{
+        .protocolVersion = protocol.version,
+        ._meta = .{ .synth = .{ .protocol = synth.version, .browser = true } },
+    });
+    _ = try desktop.expectResult(hello);
+    const id = try fixture.arena.allocator().dupe(u8, (try desktop.open(fixture.project)).sessionId);
+    const join = try other.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = id, .cwd = fixture.project });
+    _ = try other.expectResult(join);
+    const stack = fixture.agent.session.?.stack;
+    const initial = stack.registry.tools.count();
+    for (0..2) |_| {
+        const turn = try desktop.prompt(id, "inspect network");
+        const call = try desktop.awaitMethod(synth.method.browser);
+        try testing.expectEqualStrings("network", call.params.?.object.get("operation").?.string);
+        try other.answer(call.id.?, browser.Result{ .content = "wrong client" });
+        const steering = try other.prompt(id, "inspect network");
+        try testing.expectEqualStrings("finish the turn first", (try other.expectError(steering)).message);
+        {
+            fixture.agent.mutex.lockUncancelable(testing.io);
+            defer fixture.agent.mutex.unlock(testing.io);
+            try testing.expect(fixture.agent.calls.contains(call.id.?.number));
+        }
+        try desktop.answer(call.id.?, browser.Result{ .content = "page timing" });
+        try testing.expectEqual(protocol.StopReason.end_turn, try desktop.stopReason(turn));
+        try testing.expectEqual(initial + @typeInfo(browser.Operation).@"enum".field_names.len, stack.registry.tools.count());
+        inline for (@typeInfo(browser.Operation).@"enum".field_names) |field| {
+            try testing.expect(std.mem.indexOf(u8, stack.loop.tools_json.?, "browser_" ++ field) != null);
+        }
+    }
+    desktop.close();
+    connected = false;
+    for (0..500) |_| {
+        if (fixture.agent.connectionCount() == 1) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+    } else return error.Timeout;
+    const result = try stack.registry.execute(.{
+        .allocator = fixture.arena.allocator(),
+        .io = testing.io,
+        .project_root = fixture.project,
+        .reads = stack.loop.reads,
+    }, "browser_network", .null);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("The Synth Desktop browser is disconnected.", result.content);
+    const turn = try other.prompt(id, "make a note");
+    const permission = try other.awaitPermission();
+    try other.choose(permission.id, "once");
+    try testing.expectEqual(protocol.StopReason.end_turn, try other.stopReason(turn));
+    try testing.expectEqual(initial, stack.registry.tools.count());
+    try testing.expect(std.mem.indexOf(u8, stack.loop.tools_json.?, "browser_") == null);
 }
