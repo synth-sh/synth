@@ -17,3 +17,6 @@ zig-pkg
 *.json
 !*.schema.json
 *.json.lock
+
+# System Files
+.DS_STORE
