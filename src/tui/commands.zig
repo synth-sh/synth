@@ -24,7 +24,6 @@ const client = @import("../acp/connection.zig");
 const Model = @import("model.zig");
 const ModelPicker = @import("model_picker.zig");
 const Notification = @import("notification.zig");
-const SessionPicker = @import("session_picker.zig");
 const Slash = @import("slash.zig");
 const SlashCommand = @import("../core/slash_command.zig");
 
@@ -230,10 +229,8 @@ fn runSkill(self: *Model, ctx: *vxfw.EventContext, line: []const u8) !bool {
     return true;
 }
 
-/// Ask for this project's stored sessions. They arrive on a later tick, and
-/// open the switcher then.
 pub fn showSessions(self: *Model) !void {
-    try self.mirror.listSessions(SessionPicker.fetch_limit);
+    try self.mirror.listProjects(false);
 }
 
 fn approvalsSaying(mode: Config.Approvals) []const u8 {
@@ -248,8 +245,21 @@ fn approvalsSaying(mode: Config.Approvals) []const u8 {
 pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) !void {
     switch (answer) {
         .sessions => |listed| {
-            try self.sessions.show(listed, self.mirror.status.handle);
+            defer answer.deinit(self.allocator);
+            try self.sessions.showLegacy(listed, self.mirror.status.handle);
         },
+        .projects => |listed| {
+            if (listed.startup) {
+                for (listed.history.checkouts) |checkout| {
+                    if (checkout.sessions.len > 0) break;
+                } else {
+                    defer answer.deinit(self.allocator);
+                    return finishStartup(self);
+                }
+            }
+            try self.sessions.showProjects(listed.arena, listed.history, self.mirror.status.handle, listed.startup);
+        },
+        .session_switch => |result| try self.finishSessionSwitch(result.switched, result.startup),
         .search => |found| {
             defer answer.deinit(self.allocator);
             try showHits(self, ctx, found.query, found.hits);
@@ -513,6 +523,14 @@ test "slash commands match the whole name" {
 /// sign-in in use has ended.
 pub fn needsProvider(self: *Model) bool {
     return self.mirror.status.provider_missing;
+}
+
+pub fn finishStartup(self: *Model) !void {
+    if (self.startup_model) |name| {
+        self.startup_model = null;
+        try self.mirror.switchModel(name, null, null);
+    }
+    _ = try offerProvidersInstead(self);
 }
 
 /// Open the providers dialog when there is nothing to act on. Returns whether

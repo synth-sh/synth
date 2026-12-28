@@ -404,7 +404,11 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
             if (self.sessions.open) {
                 switch (self.sessions.handleKey(key)) {
                     .none => {},
-                    .cancel => self.sessions.close(),
+                    .cancel => {
+                        const startup = self.sessions.startup;
+                        self.sessions.close();
+                        if (startup) try commands.finishStartup(self);
+                    },
                     .choose => {
                         if (self.sessions.selectedSession()) |chosen| try self.switchSession(chosen);
                         self.sessions.close();

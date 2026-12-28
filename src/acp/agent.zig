@@ -362,6 +362,7 @@ fn perform(self: *Agent, connection: *Connection, id: ?rpc.Id, method: []const u
         const session = try self.sessionFor(request.sessionId);
         return session.setConfigOption(request, connection, asked, arena);
     }
+    if (eql(u8, method, synth.method.project_history)) return connection.reply(asked, try self.projectHistory(arena));
     if (std.mem.startsWith(u8, method, "_synth/")) return self.performSynth(connection, asked, method, params, arena);
     return error.MethodNotFound;
 }
@@ -564,6 +565,7 @@ fn open(self: *Agent, cwd: []const u8, handle: ?[]const u8, servers: []const mcp
     if (handle) |wanted| {
         if (self.session) |session| {
             if (std.mem.eql(u8, session.handle, wanted)) {
+                try checkResumeDirectories(self.io, session.stack.project.root, session.cwd);
                 try self.sendSnapshots(session);
                 return session;
             }
@@ -587,12 +589,16 @@ fn open(self: *Agent, cwd: []const u8, handle: ?[]const u8, servers: []const mcp
     };
     defer self.allocator.free(where);
 
+    const checkout = if (id) |stored| try db.sessionCheckout(stored, self.allocator) else null;
+    defer if (checkout) |root| self.allocator.free(root);
+    if (checkout) |root| try checkResumeDirectories(self.io, root, where);
+
     const lock = try db.lockSession(taken);
-    self.closeSession();
-    const session = Session.create(self, id, taken, where, servers) catch |err| {
+    const session = Session.create(self, id, taken, where, checkout, servers) catch |err| {
         lock.release(self.io);
         return err;
     };
+    self.closeSession();
     self.session = session;
     self.lock = lock;
     errdefer self.closeSession();
@@ -901,6 +907,55 @@ fn answered(self: *Agent, connection: *Connection, message: rpc.Message) void {
     loop.decide(decision) catch |err| self.noticeFmt(.warning, "Could not decide: {s}", .{@errorName(err)});
 }
 
+fn projectHistory(self: *Agent, arena: std.mem.Allocator) !synth.ProjectHistory {
+    const db = self.options.db;
+    const rows = try db.recentCheckouts(arena, 30);
+    const checkouts = try arena.alloc(synth.ProjectHistory.Checkout, rows.len);
+    for (rows, checkouts) |row, *out| {
+        const availability = try directoryAvailability(self.io, row.root);
+        const project = if (availability == .present) try Project.atCheckout(arena, self.io, row.root) else null;
+        const history = try db.checkoutSessions(arena, row.id);
+        const sessions = try arena.alloc(synth.ProjectHistory.Session, history.len);
+        for (history, sessions) |found, *stored| stored.* = .{
+            .handle = found.handle,
+            .title = found.title,
+            .cwd = found.cwd,
+            .live = db.isSessionHeld(found.handle),
+            .has_open_todos = found.has_open_todos,
+            .available = availability == .present and (std.mem.eql(u8, found.cwd, row.root) or
+                try directoryAvailability(self.io, found.cwd) == .present),
+        };
+        const path = row.repository_path orelse row.root;
+        const label = if (std.mem.eql(u8, std.fs.path.basename(path), ".git")) std.fs.path.dirname(path) orelse path else path;
+        const name = std.fs.path.basename(label);
+        out.* = .{
+            .root = row.root,
+            .repository_id = row.repository_id,
+            .repository_name = if (name.len == 0) label else name,
+            .branch = if (project) |p| p.branch else null,
+            .detached = if (project) |p| p.git_common_dir != null and p.branch == null else false,
+            .availability = availability,
+            .sessions = sessions,
+        };
+    }
+    return .{ .checkouts = checkouts };
+}
+
+fn directoryAvailability(io: std.Io, path: []const u8) !synth.ProjectHistory.Availability {
+    const dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => .missing,
+        error.Canceled => error.Canceled,
+        else => .unavailable,
+    };
+    dir.close(io);
+    return .present;
+}
+
+fn checkResumeDirectories(io: std.Io, root: []const u8, cwd: []const u8) !void {
+    if (try directoryAvailability(io, root) != .present) return error.CheckoutUnavailable;
+    if (!std.mem.eql(u8, root, cwd) and try directoryAvailability(io, cwd) != .present) return error.SessionCwdUnavailable;
+}
+
 /// What `session/list` returns: the sessions stored for the project holding
 /// `cwd`, or every project's when it names none.
 fn listSessions(self: *Agent, arena: std.mem.Allocator, request: protocol.ListSessions) !protocol.SessionList {
@@ -985,6 +1040,9 @@ fn firstLine(text: []const u8) []const u8 {
 fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.UnknownSession => "no such session",
+        error.CheckoutUnavailable => "the session's checkout is missing or unavailable",
+        error.SessionCwdUnavailable => "the session's working directory is missing or unavailable",
+        error.CheckoutChanged => "the session's working directory no longer belongs to its original checkout",
         error.RelativeCwd => "cwd must be an absolute path",
         error.FileNotFound => "no such directory",
         error.NotDir => "not a directory",
@@ -1539,7 +1597,7 @@ const Session = struct {
 
     /// The stored session `id`, or a new one, whose row is made once there is
     /// anything to keep in it, as on master.
-    fn create(agent: *Agent, id: ?i64, handle: []const u8, cwd: []const u8, servers: []const mcp_tools.Server) !*Session {
+    fn create(agent: *Agent, id: ?i64, handle: []const u8, cwd: []const u8, checkout: ?[]const u8, servers: []const mcp_tools.Server) !*Session {
         const allocator = agent.allocator;
         const io = agent.io;
         const options = agent.options;
@@ -1571,6 +1629,7 @@ const Session = struct {
                 .provider => "",
             },
             .cwd = owned_cwd,
+            .expected_project_root = checkout,
             .home = options.home,
             .db = options.db,
             .mcp_auth = if (self.mcp_auth) |*store| store else null,
@@ -4306,6 +4365,88 @@ test "session list cursors page through equal timestamps and stay within their p
     const remaining = try client.request(protocol.method.session_list, protocol.ListSessions{ .cursor = global.nextCursor.? });
     const global_tail = try rpc.parse(protocol.SessionList, arena, try client.expectResult(remaining));
     try testing.expectEqual(@as(usize, 4), global_tail.sessions.len);
+}
+
+test "project history groups checkouts and resumes only in the stored checkout" {
+    const fixture = try Fixture.create();
+    const client = try fixture.connect();
+    defer fixture.destroy();
+    defer client.close();
+    const io = testing.io;
+    const db = &fixture.db;
+    const dir = fixture.tmp.dir;
+    const a = fixture.arena.allocator();
+    try dir.createDirPath(io, "project/.git/worktrees/topic");
+    try dir.createDirPath(io, "topic/src");
+    try dir.writeFile(io, .{ .sub_path = "project/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try dir.writeFile(io, .{ .sub_path = "topic/.git", .data = "gitdir: ../project/.git/worktrees/topic\n" });
+    try dir.writeFile(io, .{ .sub_path = "project/.git/worktrees/topic/HEAD", .data = "ref: refs/heads/topic\n" });
+    try dir.writeFile(io, .{ .sub_path = "project/.git/worktrees/topic/commondir", .data = "../..\n" });
+    const topic = try dir.realPathFileAlloc(io, "topic", a);
+    const topic_cwd = try dir.realPathFileAlloc(io, "topic/src", a);
+    const main_id = try db.resolveProject(fixture.project, "project");
+    const topic_id = try db.resolveProject(topic, "topic");
+    const main = try db.createSessionAs(main_id, fixture.project, "fixture", "ses_main");
+    const saved = try db.createSessionAs(topic_id, topic_cwd, "fixture", "ses_topic");
+    _ = try db.appendMessage(main, 1, "user", "main history", null, 0, null);
+    _ = try db.appendMessage(saved, 1, "user", "topic history", null, 0, null);
+    try db.setTodos(saved, &.{.{ .text = "continue", .status = .pending }});
+    try db.addApproval(main_id, "bash", "git notes show");
+    try db.addApproval(topic_id, "bash", "git status");
+
+    try client.initialize(true);
+    const fresh = try client.open(fixture.project);
+    const arena = client.arena.allocator();
+    const request = try client.request(synth.method.project_history, protocol.Empty{});
+    const history = try rpc.parse(synth.ProjectHistory, arena, try client.expectResult(request));
+    try testing.expectEqual(@as(usize, 2), history.checkouts.len);
+    try testing.expect(history.checkouts[0].repository_id != null);
+    try testing.expectEqual(history.checkouts[0].repository_id, history.checkouts[1].repository_id);
+    for (history.checkouts) |checkout| {
+        const is_topic = std.mem.eql(u8, checkout.root, topic);
+        try testing.expectEqualStrings(if (is_topic) "topic" else "main", checkout.branch.?);
+        try testing.expectEqual(@as(usize, 1), checkout.sessions.len);
+        try testing.expect(checkout.sessions[0].available);
+        try testing.expectEqual(is_topic, checkout.sessions[0].has_open_todos);
+    }
+
+    const load = try client.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = "ses_topic", .cwd = fixture.project });
+    const resumed = try rpc.parse(synth.Snapshot, arena, (try client.awaitMethod(synth.method.snapshot)).params);
+    _ = try client.expectResult(load);
+    try testing.expectEqualStrings("ses_topic", resumed.sessionId);
+    try testing.expectEqualStrings(topic_cwd, resumed.status.root);
+    try testing.expectEqualStrings(topic, resumed.status.cwd);
+    const allowed = try client.request(synth.method.approvals, protocol.SessionId{ .sessionId = "ses_topic" });
+    const allowances = try rpc.parse([]const synth.Allowance, arena, try client.expectResult(allowed));
+    try testing.expectEqual(@as(usize, 1), allowances.len);
+    try testing.expectEqualStrings("git status", allowances[0].pattern);
+    const turn = try client.prompt("ses_topic", "run: git notes show");
+    try client.choose((try client.awaitPermission()).id, "deny");
+    _ = try client.stopReason(turn);
+
+    const fresh_request = try client.request(protocol.method.session_new, protocol.NewSession{ .cwd = fixture.project });
+    const replacement = try rpc.parse(synth.Snapshot, arena, (try client.awaitMethod(synth.method.snapshot)).params);
+    _ = try client.expectResult(fresh_request);
+    try testing.expect(!std.mem.eql(u8, fresh.status.handle, replacement.status.handle));
+    try dir.createDirPath(io, "topic/src/.git");
+    const moved = try client.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = "ses_topic", .cwd = fixture.project });
+    try testing.expectEqualStrings("the session's working directory no longer belongs to its original checkout", (try client.expectError(moved)).message);
+    try dir.deleteTree(io, "topic/src");
+    const cwd_missing = try client.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = "ses_topic", .cwd = fixture.project });
+    try testing.expectEqualStrings("the session's working directory is missing or unavailable", (try client.expectError(cwd_missing)).message);
+    try dir.deleteTree(io, "topic");
+    const refresh = try client.request(synth.method.project_history, protocol.Empty{});
+    const missing = try rpc.parse(synth.ProjectHistory, arena, try client.expectResult(refresh));
+    try testing.expectEqual(@as(usize, 2), missing.checkouts.len);
+    try testing.expectEqual(missing.checkouts[0].repository_id, missing.checkouts[1].repository_id);
+    for (missing.checkouts) |checkout| {
+        if (!std.mem.eql(u8, checkout.root, topic)) continue;
+        try testing.expectEqual(.missing, checkout.availability);
+        try testing.expect(!checkout.sessions[0].available);
+    }
+    const retry = try client.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = "ses_topic", .cwd = fixture.project });
+    try testing.expectEqualStrings("the session's checkout is missing or unavailable", (try client.expectError(retry)).message);
+    _ = try client.expectResult(try client.request(synth.method.approvals, protocol.SessionId{ .sessionId = replacement.status.handle }));
 }
 
 test "browser tools follow the prompting client and route only to its connection" {

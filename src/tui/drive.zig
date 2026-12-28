@@ -27,6 +27,7 @@ pub const Options = struct {
     /// when sessions are reached through a host's bridge, which does that
     /// at its end.
     attach_here: bool = true,
+    offer_projects: bool = false,
 };
 
 /// How a TUI left its session.
@@ -78,6 +79,7 @@ pub fn drive(
         .bell = config.bell,
         .prune_policy = config.prune,
         .db = if (db) |*settings| settings else null,
+        .startup_model = options.model,
     };
 
     var failure: Connection.Diagnostic = .{};
@@ -93,7 +95,6 @@ pub fn drive(
         return null;
     };
     model.mirror = mirror;
-    if (options.model) |name| try mirror.switchModel(name, null, null);
 
     var buffer: [1024]u8 = undefined;
     var app: vxfw.App = try .init(io, allocator, init.environ_map, &buffer);
@@ -104,7 +105,9 @@ pub fn drive(
     defer model.deinit();
     tui_bell.askForFocusReports(&app);
     defer tui_bell.stopFocusReports(&app);
-    if (mirror.status.provider_missing) try tui_commands.showProviders(model);
+    if (options.offer_projects and mirror.started_fresh) {
+        try mirror.listProjects(true);
+    } else try tui_commands.finishStartup(model);
 
     while (true) {
         try app.run(tui_app.widget(model), .{});

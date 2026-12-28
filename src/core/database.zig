@@ -134,8 +134,8 @@ fn backfillRepositories(self: *Database) !void {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Checkout = struct { id: i64, root: []const u8 };
-    var checkouts: std.ArrayList(Checkout) = .empty;
+    const Unlinked = struct { id: i64, root: []const u8 };
+    var checkouts: std.ArrayList(Unlinked) = .empty;
     {
         var rows = try self.conn.rows("SELECT id, root FROM project WHERE repository_id IS NULL", .{});
         defer rows.deinit();
@@ -294,6 +294,69 @@ pub fn projectByRoot(self: *Database, root: []const u8) !?i64 {
     const row = try self.conn.row("SELECT id FROM project WHERE root = ?", .{root}) orelse return null;
     defer row.deinit();
     return row.int(0);
+}
+
+pub const Checkout = struct {
+    id: i64,
+    root: []const u8,
+    repository_id: ?i64,
+    repository_path: ?[]const u8,
+};
+
+pub fn recentCheckouts(self: *Database, arena: std.mem.Allocator, repository_limit: usize) ![]Checkout {
+    var rows = try self.conn.rows(
+        \\WITH recent AS (
+        \\  SELECT repository_id IS NOT NULL AS linked, coalesce(repository_id, id) AS group_id,
+        \\         max(last_used_at) AS last_used
+        \\  FROM project GROUP BY linked, group_id
+        \\  ORDER BY last_used DESC, linked DESC, group_id DESC LIMIT ?
+        \\)
+        \\SELECT p.id, p.root, p.repository_id, r.path
+        \\FROM recent g JOIN project p ON g.linked = (p.repository_id IS NOT NULL)
+        \\  AND g.group_id = coalesce(p.repository_id, p.id)
+        \\LEFT JOIN repository r ON r.id = p.repository_id
+        \\ORDER BY g.last_used DESC, g.linked DESC, g.group_id DESC, p.last_used_at DESC, p.id DESC
+    , .{@as(i64, @intCast(repository_limit))});
+    defer rows.deinit();
+
+    var out: std.ArrayList(Checkout) = .empty;
+    while (rows.next()) |row| try out.append(arena, .{
+        .id = row.int(0),
+        .root = try arena.dupe(u8, row.text(1)),
+        .repository_id = row.nullableInt(2),
+        .repository_path = if (row.nullableText(3)) |path| try arena.dupe(u8, path) else null,
+    });
+    if (rows.err) |err| return err;
+    return out.items;
+}
+
+pub const CheckoutSession = struct {
+    handle: []const u8,
+    title: []const u8,
+    cwd: []const u8,
+    has_open_todos: bool,
+};
+
+pub fn checkoutSessions(self: *Database, arena: std.mem.Allocator, project_id: i64) ![]CheckoutSession {
+    var rows = try self.conn.rows(
+        \\SELECT s.public_id, s.title, s.cwd,
+        \\       EXISTS (SELECT 1 FROM todo WHERE session_id = s.id AND status IN ('pending', 'active'))
+        \\FROM session s
+        \\WHERE s.project_id = ? AND s.parent_tool_call IS NULL
+        \\  AND EXISTS (SELECT 1 FROM message WHERE session_id = s.id)
+        \\ORDER BY s.updated_at DESC, s.public_id DESC
+    , .{project_id});
+    defer rows.deinit();
+
+    var out: std.ArrayList(CheckoutSession) = .empty;
+    while (rows.next()) |row| try out.append(arena, .{
+        .handle = try arena.dupe(u8, row.text(0)),
+        .title = try arena.dupe(u8, row.text(1)),
+        .cwd = try arena.dupe(u8, row.text(2)),
+        .has_open_todos = row.int(3) != 0,
+    });
+    if (rows.err) |err| return err;
+    return out.items;
 }
 
 pub fn pageSessions(
@@ -560,6 +623,15 @@ pub fn sessionByHandle(self: *Database, public_id: []const u8) !?i64 {
     ) orelse return null;
     defer row.deinit();
     return row.int(0);
+}
+
+pub fn sessionCheckout(self: *Database, session_id: i64, allocator: std.mem.Allocator) ![]const u8 {
+    const row = try self.conn.row(
+        "SELECT p.root FROM session s JOIN project p ON p.id = s.project_id WHERE s.id = ?",
+        .{session_id},
+    ) orelse return error.UnknownSession;
+    defer row.deinit();
+    return allocator.dupe(u8, row.text(0));
 }
 
 /// Where a session ran. Caller owns the result.

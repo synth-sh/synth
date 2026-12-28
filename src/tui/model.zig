@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 const Cell = vaxis.Cell;
 
 const Database = @import("../core/database.zig");
+const ProjectHistory = @import("../acp/synth.zig").ProjectHistory;
 const Conversation = @import("../core/conversation.zig");
 const Role = Conversation.Role;
 const AgentLoop = @import("../agent/loop.zig");
@@ -214,6 +215,7 @@ history_draft: ?[]const u8 = null,
 rename: Rename = undefined,
 /// The session switcher. Closed unless ctrl+p opened it.
 sessions: SessionPicker = undefined,
+startup_model: ?[]const u8 = null,
 /// The model switcher. Closed unless ctrl+o or `/model` opened it.
 models: ModelPicker = undefined,
 /// The provider connect flow. Closed unless `/providers` opened it.
@@ -880,17 +882,25 @@ fn holdImage(self: *Model, bytes: []const u8, label: []const u8) void {
 /// Swap the transcript for another session's, ending this one as quitting
 /// would. A session another process hosts is attached to there; a stored
 /// one's transcript arrives on a later tick.
-pub fn switchSession(self: *Model, chosen: Database.SessionInfo) !void {
-    if (std.mem.eql(u8, self.mirror.status.handle, chosen.public_id)) return;
+pub fn switchSession(self: *Model, chosen: ProjectHistory.Session) !void {
+    if (!chosen.available or std.mem.eql(u8, self.mirror.status.handle, chosen.handle)) return;
+    const startup = self.sessions.startup;
     if (chosen.live and self.mirror.attachesHere()) {
-        try self.mirror.attach(chosen.public_id);
+        try self.mirror.attach(chosen.handle);
+        try self.finishSessionSwitch(std.mem.eql(u8, self.mirror.status.handle, chosen.handle), startup);
     } else {
-        try self.mirror.switchTo(chosen.public_id);
+        try self.mirror.switchTo(chosen.handle, chosen.cwd, startup);
     }
-    self.input.clear();
-    self.mentions.close();
-    self.slash.close();
-    self.held.clear();
+}
+
+pub fn finishSessionSwitch(self: *Model, switched: bool, startup: bool) !void {
+    if (switched) {
+        self.input.clear();
+        self.mentions.close();
+        self.slash.close();
+        self.held.clear();
+    }
+    if (startup) try commands.finishStartup(self);
 }
 
 /// Start an empty session alongside this one on its server. False while a
