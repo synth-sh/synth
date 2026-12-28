@@ -565,7 +565,6 @@ fn open(self: *Agent, cwd: []const u8, handle: ?[]const u8, servers: []const mcp
     if (handle) |wanted| {
         if (self.session) |session| {
             if (std.mem.eql(u8, session.handle, wanted)) {
-                try checkResumeDirectories(self.io, session.stack.project.root, session.cwd);
                 try self.sendSnapshots(session);
                 return session;
             }
@@ -4423,6 +4422,13 @@ test "project history groups checkouts and resumes only in the stored checkout" 
     const turn = try client.prompt("ses_topic", "run: git notes show");
     try client.choose((try client.awaitPermission()).id, "deny");
     _ = try client.stopReason(turn);
+
+    try dir.deleteTree(io, "topic/src");
+    const attach = try client.request(protocol.method.session_load, protocol.LoadSession{ .sessionId = "ses_topic", .cwd = fixture.project });
+    const attached = try rpc.parse(synth.Snapshot, arena, (try client.awaitMethod(synth.method.snapshot)).params);
+    _ = try client.expectResult(attach);
+    try testing.expectEqualStrings("ses_topic", attached.sessionId);
+    try testing.expectEqualStrings(topic_cwd, attached.status.root);
 
     const fresh_request = try client.request(protocol.method.session_new, protocol.NewSession{ .cwd = fixture.project });
     const replacement = try rpc.parse(synth.Snapshot, arena, (try client.awaitMethod(synth.method.snapshot)).params);

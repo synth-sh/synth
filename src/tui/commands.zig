@@ -527,10 +527,21 @@ pub fn needsProvider(self: *Model) bool {
 
 pub fn finishStartup(self: *Model) !void {
     if (self.startup_model) |name| {
-        self.startup_model = null;
         try self.mirror.switchModel(name, null, null);
+        self.startup_model = null;
     }
     _ = try offerProvidersInstead(self);
+}
+
+test "a failed startup model request keeps the requested model" {
+    const testing = std.testing;
+    var model: Model = undefined;
+    try @import("test_model.zig").offline(&model);
+    defer model.deinit();
+    model.startup_model = "requested";
+
+    try testing.expectError(error.SessionEnded, finishStartup(&model));
+    try testing.expectEqualStrings("requested", model.startup_model.?);
 }
 
 /// Open the providers dialog when there is nothing to act on. Returns whether

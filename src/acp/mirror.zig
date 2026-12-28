@@ -296,9 +296,14 @@ pub fn open(
             const destination = elsewhere orelse connection;
             if (target != .latest or elsewhere != null) try destination.initialize(arena, failure);
             const id = try loadSession(destination, named);
-            const opened: ?std.DoublyLinkedList = awaitOpened(allocator, destination, id, failure) catch |err| switch (err) {
-                error.Refused => if (target == .latest) null else return err,
-                else => return err,
+            var local_diagnostic: Connection.Diagnostic = .{};
+            const diagnostic = failure orelse &local_diagnostic;
+            const opened: ?std.DoublyLinkedList = awaitOpened(allocator, destination, id, diagnostic) catch |err| refused: {
+                if (err != error.Refused or target != .latest) return err;
+                const reason = if (diagnostic.message.len == 0) "the agent refused the resume" else diagnostic.message;
+                try self.say("Could not resume the latest session: {s}. Starting a fresh one.", .{reason});
+                diagnostic.message = "";
+                break :refused null;
             };
             if (opened) |messages| {
                 if (elsewhere) |reached| {
@@ -1796,6 +1801,9 @@ test "continuing falls back to a fresh session when stored history cannot resume
     defer mirror.close();
     try testing.expect(mirror.started_fresh);
     try testing.expect(!std.mem.eql(u8, "ses_gone", mirror.status.handle));
+    const notice = mirror.takeNotice() orelse return error.MissingResumeNotice;
+    defer testing.allocator.free(notice);
+    try testing.expectEqualStrings("Could not resume the latest session: the session's working directory is missing or unavailable. Starting a fresh one.", notice);
 
     try mirror.listProjects(true);
     const listing = try pollForAnswer(mirror);
