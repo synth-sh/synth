@@ -4271,8 +4271,8 @@ test "session list cursors page through equal timestamps and stay within their p
     defer fixture.destroy();
     const db = &fixture.db;
     const home = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, fixture.project, fixture.arena.allocator());
-    const project = try db.resolveProject(home, "git", "fixture");
-    const other = try db.resolveProject("/other", "git", "other");
+    const project = try db.resolveProject(home, "fixture");
+    const other = try db.resolveProject("/other", "other");
     for (0..53) |_| {
         const id = try db.createSession(project, home, "fixture");
         _ = try db.appendMessage(id, 1, "user", "saved", null, 0, null);

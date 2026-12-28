@@ -370,7 +370,7 @@ pub fn attachDatabase(
     model: []const u8,
 ) !void {
     self.db = db;
-    self.project_id = try db.resolveProject(self.project_root, "git", project_name);
+    self.project_id = try db.resolveProject(self.project_root, project_name);
     self.session_cwd = cwd;
     self.session_model = model;
     try self.reloadAllowances();

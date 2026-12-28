@@ -36,6 +36,7 @@ pub const all = [_]Migration{
     .{ .version = 8, .sql = @embedFile("migrations/008_checkpoint.sql") },
     .{ .version = 9, .sql = @embedFile("migrations/009_tool_result_call.sql") },
     .{ .version = 10, .sql = @embedFile("migrations/010_message_origin.sql") },
+    .{ .version = 11, .sql = @embedFile("migrations/011_repository.sql") },
 };
 
 /// The version this build writes. Derived, so adding a migration is one edit.

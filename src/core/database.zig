@@ -10,6 +10,7 @@ const zqlite = @import("zqlite");
 const Conversation = @import("conversation.zig");
 const Todo = @import("todo.zig");
 const Config = @import("config.zig");
+const Project = @import("project.zig");
 const migrations = @import("migrations.zig");
 const SessionLock = @import("session_lock.zig");
 
@@ -39,8 +40,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, db_path: []const u8) !Data
     if (!std.mem.eql(u8, db_path, ":memory:")) try keepPrivate(io, db_path);
 
     // NoMutex: this connection is the UI thread's. A worker opens its own.
-    var conn = try zqlite.open(path, zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.NoMutex);
-    errdefer conn.close();
+    const conn = try zqlite.open(path, zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.NoMutex);
 
     var db = Database{ .conn = conn, .io = io, .allocator = allocator };
     errdefer db.deinit();
@@ -53,6 +53,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, db_path: []const u8) !Data
     conn.execNoArgs("PRAGMA foreign_keys = ON") catch {};
 
     try db.migrate();
+    try db.backfillRepositories();
 
     return db;
 }
@@ -100,25 +101,68 @@ pub fn nowMs(self: *Database) i64 {
     return std.Io.Timestamp.now(self.io, .real).toMilliseconds();
 }
 
-/// Find the project row for `root`, creating it if absent. Returns its id and
-/// bumps `last_used_at` either way.
-pub fn resolveProject(
-    self: *Database,
-    root: []const u8,
-    vcs: ?[]const u8,
-    name: []const u8,
-) !i64 {
+/// Update a checkout's repository link without changing its project id.
+pub fn resolveProject(self: *Database, root: []const u8, name: []const u8) !i64 {
     const now = self.nowMs();
+    var project = try Project.atCheckout(self.allocator, self.io, root);
+    defer if (project) |*p| p.deinit(self.allocator);
+    const repository_id = if (project) |*p| try self.resolveRepository(p) else null;
+    const vcs: ?[]const u8 = if (project) |p| @tagName(p.vcs) else null;
     try self.conn.exec(
-        \\INSERT INTO project (root, vcs, name, created_at, last_used_at)
-        \\VALUES (?, ?, ?, ?, ?)
-        \\ON CONFLICT(root) DO UPDATE SET last_used_at = excluded.last_used_at
-    , .{ root, vcs, name, now, now });
+        \\INSERT INTO project (root, vcs, name, created_at, last_used_at, repository_id)
+        \\VALUES (?, ?, ?, ?, ?, ?)
+        \\ON CONFLICT(root) DO UPDATE SET
+        \\  last_used_at = excluded.last_used_at,
+        \\  vcs = COALESCE(excluded.vcs, project.vcs),
+        \\  repository_id = COALESCE(excluded.repository_id, project.repository_id)
+    , .{ root, vcs, name, now, now, repository_id });
 
-    const row = try self.conn.row("SELECT id FROM project WHERE root = ?", .{root}) orelse
-        return error.ProjectNotFound;
+    return (try self.projectByRoot(root)) orelse error.ProjectNotFound;
+}
+
+fn resolveRepository(self: *Database, project: *const Project) !?i64 {
+    const path = project.repositoryPath() orelse return null;
+    const kind: []const u8 = if (project.vcs == .git) "git" else "directory";
+    try self.conn.exec("INSERT INTO repository (kind, path) VALUES (?, ?) ON CONFLICT DO NOTHING", .{ kind, path });
+    const row = try self.conn.row("SELECT id FROM repository WHERE kind = ? AND path = ?", .{ kind, path }) orelse
+        return error.RepositoryNotFound;
     defer row.deinit();
     return row.int(0);
+}
+
+fn backfillRepositories(self: *Database) !void {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Checkout = struct { id: i64, root: []const u8 };
+    var checkouts: std.ArrayList(Checkout) = .empty;
+    {
+        var rows = try self.conn.rows("SELECT id, root FROM project WHERE repository_id IS NULL", .{});
+        defer rows.deinit();
+        while (rows.next()) |row| {
+            try checkouts.append(a, .{ .id = row.int(0), .root = try a.dupe(u8, row.text(1)) });
+        }
+    }
+
+    const Link = struct { id: i64, project: Project };
+    var links: std.ArrayList(Link) = .empty;
+    for (checkouts.items) |checkout| {
+        const project = (try Project.atCheckout(a, self.io, checkout.root)) orelse continue;
+        if (project.repositoryPath() == null) continue;
+        try links.append(a, .{ .id = checkout.id, .project = project });
+    }
+    if (links.items.len == 0) return;
+
+    try self.conn.execNoArgs("BEGIN IMMEDIATE");
+    errdefer self.conn.rollback();
+    for (links.items) |*link| {
+        const repository_id = try self.resolveRepository(&link.project);
+        try self.conn.exec(
+            "UPDATE project SET repository_id = ?, vcs = ? WHERE id = ? AND root = ? AND repository_id IS NULL",
+            .{ repository_id, @tagName(link.project.vcs), link.id, link.project.root },
+        );
+    }
+    try self.conn.commit();
 }
 
 /// Create a session row and return its id.
@@ -1535,7 +1579,7 @@ fn agedFixture(dir: *std.testing.TmpDir, ages: []const u32) !Database {
     var db = try init(testing.allocator, testing.io, db_path);
     errdefer db.deinit();
 
-    const project_id = try db.resolveProject("/repo", "git", "repo");
+    const project_id = try db.resolveProject("/repo", "repo");
     for (ages) |days| {
         const session_id = try db.createSession(project_id, "/repo", "a-model");
         const message_id = try db.appendMessage(session_id, 0, "assistant", "a message", null, 0, null);
@@ -1569,7 +1613,7 @@ fn searchFixture(dir: *std.testing.TmpDir) !struct { db: Database, project_id: i
     var db = try init(testing.allocator, testing.io, db_path);
     errdefer db.deinit();
 
-    const project_id = try db.resolveProject("/repo", "git", "repo");
+    const project_id = try db.resolveProject("/repo", "repo");
     const session_id = try db.createSession(project_id, "/repo", "a-model");
 
     _ = try db.appendMessage(session_id, 0, "user", "how do I cancel a turn?", null, 0, null);
@@ -1578,7 +1622,7 @@ fn searchFixture(dir: *std.testing.TmpDir) !struct { db: Database, project_id: i
     _ = try db.appendMessage(session_id, 3, "user", "a line\nwith a needle in it\nand more", null, 0, null);
 
     // A second project, to prove a search does not reach across them.
-    const other = try db.resolveProject("/elsewhere", "git", "elsewhere");
+    const other = try db.resolveProject("/elsewhere", "elsewhere");
     const other_session = try db.createSession(other, "/elsewhere", "a-model");
     _ = try db.appendMessage(other_session, 0, "user", "cancel this too", null, 0, null);
 
@@ -1605,7 +1649,7 @@ test "the database and its WAL files are the owner's alone, even once others cou
     {
         var db = try init(testing.allocator, testing.io, db_path);
         defer db.deinit();
-        _ = try db.resolveProject("/repo", "git", "repo");
+        _ = try db.resolveProject("/repo", "repo");
         try testing.expectEqual(@as(std.posix.mode_t, 0o600), try modeOf(db_path));
         try testing.expectEqual(@as(std.posix.mode_t, 0o600), try modeOf(wal));
         try std.Io.Dir.cwd().setFilePermissions(testing.io, db_path, .fromMode(0o644), .{});
@@ -2004,8 +2048,8 @@ test "an older database is brought forward, keeping what it held" {
         try db.conn.execNoArgs(migrations.all[0].sql);
         try db.setUserVersion(1);
 
-        const project_id = try db.resolveProject("/repo", "git", "repo");
-        session_id = try db.createSession(project_id, "/repo/src", "a-model");
+        try db.conn.execNoArgs("INSERT INTO project (id, root, vcs, name, created_at, last_used_at) VALUES (1, '/repo', 'git', 'repo', 0, 0)");
+        session_id = try db.createSession(1, "/repo/src", "a-model");
     }
 
     var db = try init(testing.allocator, testing.io, db_path);
@@ -2026,6 +2070,81 @@ test "an older database is brought forward, keeping what it held" {
     const after = try db.sessionAgent(session_id, testing.allocator);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings("review", after);
+}
+
+test "upgrade groups legacy worktrees without moving sessions or approvals" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = tmp.dir;
+    const root = try dir.realPathFileAlloc(io, ".", a);
+    const db_path = try std.fs.path.joinZ(a, &.{ root, "upgrade.db" });
+    const main = try std.fs.path.join(a, &.{ root, "repo" });
+    const linked = try std.fs.path.join(a, &.{ root, "linked" });
+    const linked_cwd = try std.fs.path.join(a, &.{ linked, "src" });
+    const plain = try std.fs.path.join(a, &.{ root, "plain" });
+    const missing = try std.fs.path.join(a, &.{ root, "missing" });
+
+    try dir.createDirPath(io, "repo/.git/worktrees/linked");
+    try dir.createDirPath(io, "linked/src");
+    try dir.createDirPath(io, "plain");
+    try dir.writeFile(io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try dir.writeFile(io, .{ .sub_path = "linked/.git", .data = "gitdir: ../repo/.git/worktrees/linked\n" });
+    try dir.writeFile(io, .{ .sub_path = "repo/.git/worktrees/linked/HEAD", .data = "ref: refs/heads/linked\n" });
+    try dir.writeFile(io, .{ .sub_path = "repo/.git/worktrees/linked/commondir", .data = "../..\n" });
+
+    var old_sessions: [2]i64 = undefined;
+    {
+        var old: Database = .{
+            .conn = try zqlite.open(db_path, zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.NoMutex),
+            .io = io,
+            .allocator = a,
+        };
+        defer old.deinit();
+        for (migrations.all[0..10]) |migration| try old.conn.execNoArgs(migration.sql);
+        try old.setUserVersion(10);
+        for ([_][]const u8{ main, linked, plain, missing }, 1..) |path, i| {
+            try old.conn.exec("INSERT INTO project (id, root, vcs, name, created_at, last_used_at) VALUES (?, ?, 'git', ?, 10, 20)", .{ @as(i64, @intCast(i)), path, std.fs.path.basename(path) });
+        }
+        old_sessions[0] = try old.createSessionAs(1, main, "model", "ses_main");
+        old_sessions[1] = try old.createSessionAs(2, linked_cwd, "model", "ses_linked");
+        try old.addApproval(2, "bash", "git status");
+    }
+
+    var db = try init(a, io, db_path);
+    defer db.deinit();
+    try testing.expectEqual(@as(?i64, old_sessions[0]), try db.sessionByHandle("ses_main"));
+    try testing.expectEqual(@as(?i64, old_sessions[1]), try db.sessionByHandle("ses_linked"));
+    try testing.expectEqualStrings(linked_cwd, try db.sessionCwd(old_sessions[1], a));
+    try testing.expectEqual(@as(usize, 0), (try db.approvals(1, a)).len);
+    const linked_approvals = try db.approvals(2, a);
+    try testing.expectEqual(@as(usize, 1), linked_approvals.len);
+    try testing.expectEqualStrings("git status", linked_approvals[0].pattern);
+
+    const grouped = "SELECT COUNT(*) FROM project JOIN repository ON repository.id = repository_id WHERE kind = 'git' GROUP BY repository.id";
+    {
+        const row = (try db.conn.row(grouped, .{})).?;
+        defer row.deinit();
+        try testing.expectEqual(@as(i64, 2), row.int(0));
+    }
+    {
+        const row = (try db.conn.row("SELECT path FROM project JOIN repository ON repository.id = repository_id WHERE project.id = 3 AND kind = 'directory'", .{})).?;
+        defer row.deinit();
+        try testing.expectEqualStrings(plain, row.text(0));
+    }
+    try testing.expectEqual(@as(?i64, 4), try db.projectByRoot(missing));
+    try testing.expect((try db.conn.row("SELECT id FROM project WHERE id = 4 AND repository_id IS NOT NULL", .{})) == null);
+
+    try dir.deleteTree(io, "linked");
+    try testing.expect((try Project.atCheckout(a, io, linked)) == null);
+    try testing.expectEqual(@as(i64, 2), try db.resolveProject(linked, "linked"));
+    const row = (try db.conn.row(grouped, .{})).?;
+    defer row.deinit();
+    try testing.expectEqual(@as(i64, 2), row.int(0));
 }
 
 test "reopening an existing database does not re-run migrations" {
@@ -2061,8 +2180,8 @@ test "project, session, message and approval round-trip" {
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/repo", "git", "repo");
-    try std.testing.expectEqual(project_id, try db.resolveProject("/repo", "git", "repo"));
+    const project_id = try db.resolveProject("/repo", "repo");
+    try std.testing.expectEqual(project_id, try db.resolveProject("/repo", "repo"));
 
     const session_id = try db.createSession(project_id, "/repo/src", "qwen3");
 
@@ -2078,7 +2197,7 @@ test "project, session, message and approval round-trip" {
     try db.addApproval(project_id, "bash", "git status *");
     try db.addApproval(project_id, "write", "*");
     try db.addApproval(project_id, "bash", "cargo build *");
-    const other = try db.resolveProject("/other", "git", "other");
+    const other = try db.resolveProject("/other", "other");
     try db.addApproval(other, "bash", "rm -rf build");
 
     try expectApprovals(&db, project_id, &.{ "bash cargo build *", "bash git status *", "write *" });
@@ -2115,7 +2234,7 @@ test "loadMessages pages older messages back with tool calls and reasoning" {
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/repo", "git", "repo");
+    const project_id = try db.resolveProject("/repo", "repo");
     const session_id = try db.createSession(project_id, "/repo", "qwen3");
 
     _ = try db.appendMessage(session_id, 0, "user", "hello", null, 0, null);
@@ -2146,7 +2265,7 @@ test "loadMessages pages older messages back with tool calls and reasoning" {
 test "a tool result loads with the call it answers, one stored without it by order" {
     var db = try init(std.testing.allocator, std.testing.io, ":memory:");
     defer db.deinit();
-    const project_id = try db.resolveProject("/repo", "git", "repo");
+    const project_id = try db.resolveProject("/repo", "repo");
     const session_id = try db.createSession(project_id, "/repo", "qwen3");
 
     const first = try db.appendMessage(session_id, 0, "assistant", "", null, 0, null);
@@ -2187,7 +2306,7 @@ test "long reasoning and tool results load as previews then full bodies" {
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/repo", "git", "repo");
+    const project_id = try db.resolveProject("/repo", "repo");
     const session_id = try db.createSession(project_id, "/repo", "qwen3");
 
     const reasoning = &@as([(Conversation.preview_bytes + 100)]u8, @splat('r'));
@@ -2231,7 +2350,7 @@ test "sessions get a handle, and are found by it" {
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/tmp/project", "git", "project");
+    const project_id = try db.resolveProject("/tmp/project", "project");
     const session_id = try db.createSession(project_id, "/tmp/project", "qwen3");
 
     const handle = try db.sessionPublicId(session_id, std.testing.allocator);
@@ -2279,7 +2398,7 @@ test "deleting a session takes its messages, blobs, attachments and tool calls w
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/tmp/project", "git", "project");
+    const project_id = try db.resolveProject("/tmp/project", "project");
     const session_id = try db.createSession(project_id, "/tmp/project", "qwen3");
 
     const message_id = try db.appendMessage(session_id, 0, "assistant", "hi", 12, 4, null);
@@ -2388,7 +2507,7 @@ test "what a message carried comes back with it" {
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/tmp/project", "git", "project");
+    const project_id = try db.resolveProject("/tmp/project", "project");
     const session_id = try db.createSession(project_id, "/tmp/project", "qwen3");
 
     const message_id = try db.appendMessage(session_id, 0, "user", "/release 2.1", null, 0, null);
@@ -2434,7 +2553,7 @@ test "a long attachment comes back as a preview, and in full when asked for" {
     defer std.testing.allocator.free(body);
     @memset(body, 'z');
 
-    const project_id = try db.resolveProject("/tmp/project", "git", "project");
+    const project_id = try db.resolveProject("/tmp/project", "project");
     const session_id = try db.createSession(project_id, "/tmp/project", "qwen3");
     const message_id = try db.appendMessage(session_id, 0, "user", "/big", null, 0, null);
     try db.appendAttachment(message_id, 0, "big/SKILL.md", body);
@@ -2469,7 +2588,7 @@ test "a session's steps outlive it being closed" {
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/tmp/project", "git", "project");
+    const project_id = try db.resolveProject("/tmp/project", "project");
     const session_id = try db.createSession(project_id, "/tmp/project", "qwen3");
 
     try db.setTodos(session_id, &.{
@@ -2511,7 +2630,7 @@ test "a call's duration survives a round trip" {
     var db = try Database.init(testing.allocator, testing.io, ":memory:");
     defer db.deinit();
 
-    const project = try db.resolveProject("/repo", "git", "repo");
+    const project = try db.resolveProject("/repo", "repo");
     const session = try db.createSession(project, "/repo", "model");
     const message = try db.appendMessage(session, 0, "assistant", "", null, 0, null);
     _ = try db.appendToolCall(message, 0, "c0", "read", "{}", "ok", "out", 3, 250);
@@ -2548,7 +2667,7 @@ test "a provider's replay record comes back whole on resume, and is shed with ol
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const project_id = try db.resolveProject("/repo", "git", "repo");
+    const project_id = try db.resolveProject("/repo", "repo");
     const session_id = try db.createSession(project_id, "/repo", "gpt-test");
     const record = "{\"provider\":\"chatgpt\",\"items\":[" ++ (repeatBytes("{\"type\":\"reasoning\"},", 400)) ++ "{}]}";
 
@@ -2577,9 +2696,9 @@ test "recent sessions come from every project, and only those with anything in t
     var db = try init(std.testing.allocator, std.testing.io, db_path);
     defer db.deinit();
 
-    const api = try db.createSession(try db.resolveProject("/src/api", "git", "api"), "/src/api", "qwen3");
-    const web = try db.createSession(try db.resolveProject("/src/web", "git", "web"), "/src/web/app", "qwen3");
-    _ = try db.createSession(try db.resolveProject("/src/web", "git", "web"), "/src/web", "qwen3");
+    const api = try db.createSession(try db.resolveProject("/src/api", "api"), "/src/api", "qwen3");
+    const web = try db.createSession(try db.resolveProject("/src/web", "web"), "/src/web/app", "qwen3");
+    _ = try db.createSession(try db.resolveProject("/src/web", "web"), "/src/web", "qwen3");
     _ = try db.appendMessage(api, 0, "user", "hello", null, 0, null);
     _ = try db.appendMessage(web, 0, "user", "hi", null, 0, null);
     _ = try db.appendMessage(web, 1, "assistant", "hello", null, 0, null);
@@ -2604,7 +2723,7 @@ test "verified human intent survives compaction while hooks and legacy rows rema
     const a = std.testing.allocator;
     var db = try init(a, std.testing.io, ":memory:");
     defer db.deinit();
-    const project = try db.resolveProject("/repo", "git", "repo");
+    const project = try db.resolveProject("/repo", "repo");
     const session = try db.createSession(project, "/repo", "model");
     const human = try db.appendMessage(session, 0, "user", "inspect only", null, 0, null);
     try db.setMessageOrigin(human, .human);
@@ -2644,7 +2763,7 @@ test "image metadata survives eviction and image loading is session scoped" {
     defer std.testing.allocator.free(path);
     var db = try init(std.testing.allocator, std.testing.io, path);
     defer db.deinit();
-    const project = try db.resolveProject("/tmp/images", "git", "images");
+    const project = try db.resolveProject("/tmp/images", "images");
     const session = try db.createSession(project, "/tmp/images", "test");
     const other = try db.createSession(project, "/tmp/images", "test");
     for (0..2) |seq| {
@@ -2676,7 +2795,7 @@ test "legacy answers without typed provenance are omitted with notice" {
     const a = std.testing.allocator;
     var db = try init(a, std.testing.io, ":memory:");
     defer db.deinit();
-    const project = try db.resolveProject("/repo", "git", "repo");
+    const project = try db.resolveProject("/repo", "repo");
     const session = try db.createSession(project, "/repo", "model");
     try db.recordAuthorization(session, 1, "{\"kind\":\"human_answer\",\"answer\":\"partial answer\",\"is_complete\":false}");
     const snapshot = try db.humanIntent(a, session);

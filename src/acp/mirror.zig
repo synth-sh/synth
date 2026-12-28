@@ -1751,7 +1751,7 @@ test "allowances changed here, or in another process on the project, hold from t
     try mirror.decide(.deny);
     try pollUntil(mirror, finishedTwo);
 
-    const project = try fixture.db.resolveProject(fixture.project, "git", "project");
+    const project = try fixture.db.resolveProject(fixture.project, "project");
     try fixture.db.addApproval(project, "bash", "git stash *");
     try mirror.submit("run: git stash list", .{});
     try pollUntil(mirror, finishedThree);
@@ -2080,7 +2080,7 @@ test "a mirror loads the transcript a subagent call left" {
     const session = (try db.sessionByHandle(mirror.status.handle)).?;
     const message = (try db.messageId(session, @intCast(agentSeq(asking.seq)))).?;
     const call = (try db.toolCallId(message, 0)).?;
-    const project = try db.resolveProject(fixture.project, "git", "project");
+    const project = try db.resolveProject(fixture.project, "project");
     const child = try db.createSubagentSession(project, fixture.project, "scripted", session, call);
     _ = try db.appendMessage(child, 0, "user", "look around", null, 0, null);
     _ = try db.appendMessage(child, 1, "assistant", "found it", null, 0, null);
