@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
             };
             if (left) |l| try tui_drive.sayFarewell(init.io, null, l);
         },
-        .run => |options| try headless.run(init, options.message, options.allow),
+        .run => |options| try headless.run(init, options),
         .prompt => try prompt_dump.dump(init),
         .acp => |options| try if (options.host) acp.run(init, options.editor) else router.front(init),
         .models => try commands.models(init),

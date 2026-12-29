@@ -2,9 +2,10 @@
 
 ```
 synth [project]                start the TUI (default)
-synth run [--allow] <message>  one headless turn, no TUI
+synth run [--allow] [--session <id>] <message>  one headless turn, no TUI
 synth session list|show|rm     sessions for this project
 synth session search <text>    find text in this project's transcripts
+synth session handoff edit|clear <id>  edit or clear a handoff
 synth hooks list|review       inspect hooks and trust status
 synth hooks trust|revoke <id>  change trust for a reviewed definition
 synth hooks enable|disable <id> control whether a hook runs
@@ -40,6 +41,24 @@ session directly.
 `synth run` drives one turn and prints each step. By default it declines
 operations that prompt for approval. `--allow` authorizes ordinary approval
 prompts. Calls that specifically require a human are refused in headless runs.
+Use `synth run --session <id> "Continue"` to resume a stopped session in its
+original checkout.
+
+## Session handoffs
+
+Synth saves a short, model-maintained handoff during the session: the goal,
+changes, blockers, next action, and any checks the model mentions. A check is
+only marked passed when its exact command has a successful saved result in
+that session. Unrun or interrupted checks stay unverified. Open work comes
+from the session's existing todos.
+
+`synth session show <id>` prints the handoff before the transcript. Use
+`synth session handoff edit <id>` to edit the notes as Markdown. Keep the four
+headings and edit the text below them.
+Check evidence is read-only. Use `synth session handoff clear <id>` to remove
+the handoff. If a session is open, stop the session before editing or clearing
+its handoff from the CLI.
+`/compact` keeps the handoff; `/clear` starts fresh without touching it.
 
 ## ACP
 

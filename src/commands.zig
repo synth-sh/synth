@@ -89,6 +89,7 @@ pub fn session(init_process: std.process.Init, sub: cli.Command.Session) !void {
         .show => |handle| try showSession(&ctx, out, handle),
         .remove => |handle| try removeSession(&ctx, out, handle),
         .search => |text| try searchSessions(&ctx, out, text),
+        .handoff => |request| try changeHandoff(&ctx, out, init_process.environ_map, request.handle, request.action),
     }
 }
 
@@ -257,6 +258,20 @@ fn showSession(ctx: *Context, out: *std.Io.Writer, handle: []const u8) !void {
         return;
     };
 
+    var arena_state: std.heap.ArenaAllocator = .init(ctx.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const checkout = try ctx.db.sessionCheckout(id, arena);
+    const project = try Project.atCheckout(arena, ctx.io, checkout);
+    const branch = if (project) |p| p.branch orelse (if (p.vcs == .git) "detached" else "not a Git checkout") else "checkout unavailable";
+    try out.print("Checkout: {s}\nBranch: {s}\n", .{ checkout, branch });
+    if (try ctx.db.handoffView(arena, id)) |view| {
+        var rendered: std.Io.Writer.Allocating = .init(arena);
+        try view.print(&rendered.writer);
+        try out.writeAll(try @import("core/ansi.zig").clean(arena, rendered.written()));
+    } else try out.writeAll("No saved handoff.\n");
+    try out.writeByte('\n');
+
     const messages = try ctx.db.loadMessages(ctx.allocator, id, std.math.maxInt(i64), 1000);
     defer {
         for (messages) |*msg| msg.deinit(ctx.allocator);
@@ -276,6 +291,43 @@ fn showSession(ctx: *Context, out: *std.Io.Writer, handle: []const u8) !void {
         for (msg.tool_calls) |call| {
             try out.print("  {s}{s}{s} {s}\n", .{ dim, call.name, reset, call.arguments });
         }
+    }
+}
+
+fn changeHandoff(ctx: *Context, out: *std.Io.Writer, environ: *std.process.Environ.Map, handle: []const u8, action: cli.Command.Session.HandoffAction) !void {
+    const id = try ctx.db.findSession(ctx.project_id, handle) orelse {
+        try out.print("no session {s} in {s}\n", .{ handle, ctx.project.name() });
+        return;
+    };
+    const lock = ctx.db.lockSession(handle) catch |err| switch (err) {
+        error.SessionHeld => {
+            try out.print("{s} is running; change its handoff from its session picker or quit it first\n", .{handle});
+            return;
+        },
+        else => return err,
+    };
+    defer lock.release(ctx.io);
+    switch (action) {
+        .clear => {
+            try ctx.db.clearHandoff(id);
+            try out.writeAll("Handoff cleared.\n");
+        },
+        .edit => {
+            var state: std.heap.ArenaAllocator = .init(ctx.allocator);
+            defer state.deinit();
+            const arena = state.allocator();
+            const draft = try ctx.db.loadHandoff(arena, id);
+            const original = try Database.Handoff.editorText(arena, if (draft) |d| d.notes else .{});
+            const edited = try @import("tui/editor.zig").edit(arena, ctx.io, environ, original);
+            if (std.mem.eql(u8, original, edited)) return;
+            const notes = Database.Handoff.parseEditorText(arena, edited) catch |err| switch (err) {
+                error.InvalidHandoffMarkdown => return out.print("Handoff not saved. {s}\n", .{Database.Handoff.editor_heading_hint}),
+                error.HandoffTooLong => return out.writeAll("Handoff not saved. Keep each section to 512 bytes or less.\n"),
+                else => return err,
+            };
+            try ctx.db.editHandoff(arena, id, notes);
+            try out.writeAll("Handoff saved.\n");
+        },
     }
 }
 

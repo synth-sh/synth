@@ -1358,6 +1358,12 @@ pub fn loadHandoff(self: *Database, arena: std.mem.Allocator, session_id: i64) !
     return try std.json.parseFromSliceLeaky(Handoff.Draft, arena, row.text(0), .{ .allocate = .alloc_always });
 }
 
+pub fn editHandoff(self: *Database, arena: std.mem.Allocator, session_id: i64, notes: Handoff.Notes) !void {
+    var draft = try self.loadHandoff(arena, session_id) orelse Handoff.Draft{ .notes = .{} };
+    draft.notes = notes;
+    try self.saveHandoff(arena, session_id, draft);
+}
+
 pub fn clearHandoff(self: *Database, session_id: i64) !void {
     try self.conn.exec("DELETE FROM session_handoff WHERE session_id = ?", .{session_id});
 }
