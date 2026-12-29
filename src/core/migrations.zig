@@ -39,6 +39,7 @@ pub const all = [_]Migration{
     .{ .version = 11, .sql = @embedFile("migrations/011_repository.sql") },
     .{ .version = 12, .sql = @embedFile("migrations/012_checkout_session_page.sql") },
     .{ .version = 13, .sql = @embedFile("migrations/013_session_handoff.sql") },
+    .{ .version = 14, .sql = @embedFile("migrations/014_repository_memory.sql") },
 };
 
 /// The version this build writes. Derived, so adding a migration is one edit.

@@ -47,6 +47,19 @@ pub fn runCommand(self: *Model, ctx: *vxfw.EventContext, value: []const u8) !boo
         ctx.redraw = true;
         return true;
     }
+    if (isCommand(line, "/memory")) {
+        try projectMemory(self, ctx, std.mem.trim(u8, line["/memory".len..], SlashCommand.whitespace));
+        return true;
+    }
+    if (isCommand(line, "/remember")) {
+        const text = std.mem.trim(u8, line["/remember".len..], SlashCommand.whitespace);
+        if (text.len == 0) {
+            try self.notification.show(ctx, .info, "Use /remember <note>");
+        } else {
+            try self.mirror.projectMemory(.add, null, text);
+        }
+        return true;
+    }
     if (isCommand(line, "/search")) {
         try searchTranscripts(self, ctx, std.mem.trim(u8, line["/search".len..], " "));
         return true;
@@ -241,6 +254,19 @@ fn approvalsSaying(mode: Config.Approvals) []const u8 {
     };
 }
 
+fn projectMemory(self: *Model, ctx: *vxfw.EventContext, args: []const u8) !void {
+    if (args.len == 0) return self.mirror.projectMemory(.list, null, "");
+    var words = std.mem.tokenizeAny(u8, args, SlashCommand.whitespace);
+    const action = words.next().?;
+    if (words.next()) |raw| if (std.fmt.parseInt(i64, raw, 10) catch null) |id| {
+        const text = std.mem.trim(u8, words.rest(), SlashCommand.whitespace);
+        if (std.mem.eql(u8, action, "edit") and text.len != 0) return self.mirror.projectMemory(.edit, id, text);
+        if ((std.mem.eql(u8, action, "forget") or std.mem.eql(u8, action, "undo")) and text.len == 0)
+            return self.mirror.projectMemory(.forget, id, "");
+    };
+    try self.notification.show(ctx, .info, "Use /memory, /memory edit <id> <note>, or /memory forget <id>");
+}
+
 /// Show what the session's server answered.
 pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) !void {
     switch (answer) {
@@ -268,6 +294,12 @@ pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) 
             ctx.redraw = true;
         },
         .session_switch => |result| try self.finishSessionSwitch(result.switched, result.startup),
+        .memory => |text| {
+            defer answer.deinit(self.allocator);
+            _ = try self.conversation.append(.{ .role = .assistant, .text = text });
+            self.scroll = 0;
+            ctx.redraw = true;
+        },
         .search => |found| {
             defer answer.deinit(self.allocator);
             try showHits(self, ctx, found.query, found.hits);

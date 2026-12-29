@@ -37,6 +37,13 @@ pub const SessionHandoff = struct {
     };
 };
 
+pub const ProjectMemory = struct {
+    sessionId: []const u8,
+    action: enum { list, add, edit, forget },
+    id: ?i64 = null,
+    text: []const u8 = "",
+};
+
 pub const Hello = struct {
     protocol: u32,
     browser: bool = false,
@@ -79,6 +86,7 @@ pub const method = struct {
     pub const project_history = "_synth/project_history";
     pub const project_history_page = "_synth/project_history_page";
     pub const session_handoff = "_synth/session_handoff";
+    pub const project_memory = "_synth/project_memory";
     /// The project's standing allowances. Answered with `[]Allowance`.
     pub const approvals = "_synth/approvals";
     /// Drop and add standing allowances. Answered with `[]Allowance`, as they
