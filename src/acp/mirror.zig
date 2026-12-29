@@ -118,6 +118,7 @@ const Awaited = union(enum) {
     /// Stored sessions, at most this many of them.
     sessions: usize,
     projects: bool,
+    project_page: u64,
     switch_session: bool,
     /// The query, owned, to say what was searched for.
     search: []const u8,
@@ -148,6 +149,10 @@ pub const Answer = union(enum) {
     /// The project's stored sessions. Ids are the agent's, so zero here.
     sessions: []Database.SessionInfo,
     projects: struct { arena: std.heap.ArenaAllocator, history: synth.ProjectHistory, startup: bool },
+    project_page: struct {
+        ticket: u64,
+        data: ?struct { arena: std.heap.ArenaAllocator, page: synth.ProjectHistory.Page },
+    },
     session_switch: struct { switched: bool, startup: bool },
     search: struct { query: []u8, hits: []Database.Hit },
     /// A subagent's transcript, for the call `call` of message `seq` as the
@@ -179,6 +184,10 @@ pub const Answer = union(enum) {
             },
             .projects => |listing| {
                 var arena = listing.arena;
+                arena.deinit();
+            },
+            .project_page => |reply| if (reply.data) |data| {
+                var arena = data.arena;
                 arena.deinit();
             },
             .search => |found| {
@@ -591,6 +600,10 @@ pub fn poll(self: *Mirror) !Changes {
             if (self.lost_heard) return self.changes;
             self.lost_heard = true;
             self.ended = true;
+            var waited = self.waiting.valueIterator();
+            while (waited.next()) |awaited| {
+                if (awaited.* == .project_page) try self.keepProjectPage(awaited.project_page, null);
+            }
             if (self.socket_dir != null) {
                 try self.say("The agent running this session has stopped. Pick it up again with: synth --session {s}", .{self.status.handle});
             } else {
@@ -895,6 +908,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
         .switched = message.err == null,
         .startup = awaited.switch_session,
     } });
+    if (awaited == .project_page) return self.keepProjectPage(awaited.project_page, if (message.err == null) message.result else null);
     if (message.err) |err| {
         if (awaited == .projects) {
             if (err.code == rpc.code.method_not_found and !awaited.projects) return self.listSessions(50);
@@ -920,6 +934,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             .thinking => "loading the reasoning",
             .history => "loading older messages",
             .sessions, .projects => "listing the sessions",
+            .project_page => unreachable,
             .search => "searching",
             .models => "listing the models",
             .files => "listing the files",
@@ -993,6 +1008,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             self.answers.appendAssumeCapacity(.{ .sessions = try ownSessions(self.allocator, kept) });
         },
         .projects => |startup| try self.keepProjects(result, startup),
+        .project_page => unreachable,
         .search => |query| {
             const hits = try rpc.parse([]const synth.Hit, arena, result);
             try self.answers.ensureUnusedCapacity(self.allocator, 1);
@@ -1500,7 +1516,7 @@ pub fn listSessions(self: *Mirror, limit: usize) !void {
 
 pub fn listProjects(self: *Mirror, startup: bool) !void {
     if (self.isWaitingFor(.{ .projects = false }) or self.isWaitingFor(.{ .projects = true })) return;
-    try self.send(synth.method.project_history, protocol.SessionId{ .sessionId = self.status.handle }, .{ .projects = startup });
+    try self.send(synth.method.project_history, synth.ProjectHistory.Request{ .sessionId = self.status.handle, .paginate = true }, .{ .projects = startup });
 }
 
 fn keepProjects(self: *Mirror, result: ?std.json.Value, startup: bool) !void {
@@ -1509,6 +1525,26 @@ fn keepProjects(self: *Mirror, result: ?std.json.Value, startup: bool) !void {
     errdefer kept.deinit();
     const history: synth.ProjectHistory = if (result) |value| try rpc.parse(synth.ProjectHistory, kept.allocator(), value) else .{ .checkouts = &.{} };
     self.answers.appendAssumeCapacity(.{ .projects = .{ .arena = kept, .history = history, .startup = startup } });
+}
+
+pub fn loadProjectPage(self: *Mirror, ticket: u64, request: synth.ProjectHistory.PageRequest) !void {
+    try self.send(synth.method.project_history_page, request, .{ .project_page = ticket });
+}
+
+fn keepProjectPage(self: *Mirror, ticket: u64, result: ?std.json.Value) !void {
+    try self.answers.ensureUnusedCapacity(self.allocator, 1);
+    var reply: Answer = .{ .project_page = .{ .ticket = ticket, .data = null } };
+    if (result) |value| {
+        var kept: std.heap.ArenaAllocator = .init(self.allocator);
+        const page = rpc.parse(synth.ProjectHistory.Page, kept.allocator(), value);
+        if (page) |parsed| {
+            reply.project_page.data = .{ .arena = kept, .page = parsed };
+        } else |err| {
+            kept.deinit();
+            if (err == error.OutOfMemory) return err;
+        }
+    }
+    self.answers.appendAssumeCapacity(reply);
 }
 
 /// Search the project's transcripts. The hits land on a later poll.
@@ -1813,6 +1849,109 @@ test "continuing falls back to a fresh session when stored history cannot resume
     try testing.expectEqual(@as(usize, 1), sessions.len);
     try testing.expectEqualStrings("ses_gone", sessions[0].handle);
     try testing.expect(!sessions[0].available);
+}
+
+test "startup and in-session history page tied sessions in their stored checkouts" {
+    const fixture = try Agent.Fixture.create();
+    defer fixture.destroy();
+    const arena = fixture.arena.allocator();
+    const dir = fixture.tmp.dir;
+    try dir.createDirPath(testing.io, "topic/.git");
+    const topic = try dir.realPathFileAlloc(testing.io, "topic", arena);
+    const missing = try std.fs.path.join(arena, &.{ fixture.project, "missing" });
+    const db = &fixture.db;
+    for ([_][]const u8{ topic, missing }, [_][]const u8{ "topic", "missing" }, [_]usize{ 100, 51 }) |root, name, count| {
+        const checkout = try db.resolveProject(root, name);
+        for (0..count) |i| {
+            var buf: [40]u8 = undefined;
+            const handle = try std.fmt.bufPrint(&buf, "ses_{s}_{d:0>3}", .{ name, i });
+            const stored = try db.createSessionAs(checkout, root, "fixture", handle);
+            _ = try db.appendMessage(stored, 1, "user", "saved history", null, 0, null);
+            if (i == 0) try db.setTodos(stored, &.{.{ .text = "finish", .status = .pending }});
+        }
+        _ = try db.createSessionAs(checkout, root, "fixture", try std.fmt.allocPrint(arena, "ses_{s}_empty", .{name}));
+    }
+    try db.conn.execNoArgs("UPDATE session SET updated_at = 1234");
+
+    var convo: Conversation = .init(testing.allocator);
+    defer convo.deinit();
+    const mirror = try openFresh(fixture, &convo);
+    defer mirror.close();
+
+    try mirror.send(synth.method.project_history, protocol.SessionId{ .sessionId = mirror.status.handle }, .{ .projects = false });
+    const legacy = try pollForAnswer(mirror);
+    defer legacy.deinit(testing.allocator);
+    for (legacy.projects.history.checkouts) |checkout| {
+        if (std.mem.eql(u8, checkout.root, topic)) {
+            try testing.expectEqual(@as(usize, 100), checkout.sessions.len);
+            try testing.expect(checkout.next == null);
+            break;
+        }
+    } else return error.MissingTopic;
+
+    for ([_]bool{ true, false }) |startup| {
+        try mirror.listProjects(startup);
+        const listed = try pollForAnswer(mirror);
+        defer listed.deinit(testing.allocator);
+        try testing.expectEqual(startup, listed.projects.startup);
+        const checkouts = listed.projects.history.checkouts;
+        const present = for (checkouts) |checkout| {
+            if (std.mem.eql(u8, checkout.root, topic)) break checkout;
+        } else return error.MissingTopic;
+        const gone = for (checkouts) |checkout| {
+            if (std.mem.eql(u8, checkout.root, missing)) break checkout;
+        } else return error.MissingCheckout;
+        try testing.expectEqual(@as(usize, 50), present.sessions.len);
+        try testing.expectEqual(@as(usize, 50), gone.sessions.len);
+        try testing.expectEqual(.missing, gone.availability);
+        for (present.sessions, 0..) |row, i| {
+            var buf: [40]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "ses_topic_{d:0>3}", .{99 - i}), row.handle);
+            try testing.expect(row.available);
+        }
+        for (gone.sessions) |row| try testing.expect(!row.available);
+        try testing.expectEqualStrings("ses_missing_001", gone.sessions[49].handle);
+        try testing.expect(mirror.takeAnswer() == null);
+        if (startup) continue;
+
+        try mirror.loadProjectPage(1, .{ .root = missing, .before = present.next.? });
+        try mirror.loadProjectPage(2, .{ .root = missing, .before = gone.next.? });
+        try mirror.loadProjectPage(3, .{ .root = topic, .before = present.next.? });
+        const rejected = try pollForAnswer(mirror);
+        defer rejected.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 1), rejected.project_page.ticket);
+        try testing.expect(rejected.project_page.data == null);
+        const missing_reply = try pollForAnswer(mirror);
+        defer missing_reply.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 2), missing_reply.project_page.ticket);
+        const missing_page = missing_reply.project_page.data.?.page;
+        try testing.expectEqualStrings(missing, missing_page.root);
+        try testing.expectEqual(@as(usize, 1), missing_page.sessions.len);
+        try testing.expectEqualStrings("ses_missing_000", missing_page.sessions[0].handle);
+        try testing.expect(!missing_page.sessions[0].available and missing_page.sessions[0].has_open_todos);
+        try testing.expect(missing_page.next == null);
+
+        const replied = try pollForAnswer(mirror);
+        defer replied.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 3), replied.project_page.ticket);
+        const tail = replied.project_page.data.?.page;
+        try testing.expectEqualStrings(topic, tail.root);
+        try testing.expectEqual(@as(usize, 50), tail.sessions.len);
+        for (tail.sessions, 0..) |row, i| {
+            var buf: [40]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "ses_topic_{d:0>3}", .{49 - i}), row.handle);
+            try testing.expect(row.available);
+        }
+        try testing.expect(tail.next == null);
+        const oldest = tail.sessions[49];
+        try testing.expect(oldest.has_open_todos);
+        try mirror.switchTo(oldest.handle, oldest.cwd, false);
+        const opened = try pollForAnswer(mirror);
+        defer opened.deinit(testing.allocator);
+        try testing.expect(opened.session_switch.switched);
+        try testing.expectEqualStrings(oldest.handle, mirror.status.handle);
+        try testing.expectEqualStrings(topic, mirror.status.cwd);
+    }
 }
 
 test "allowances changed here, or in another process on the project, hold from the next call" {

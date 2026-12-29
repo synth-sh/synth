@@ -259,6 +259,10 @@ pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) 
             }
             try self.sessions.showProjects(listed.arena, listed.history, self.mirror.status.handle, listed.startup);
         },
+        .project_page => |reply| {
+            defer answer.deinit(self.allocator);
+            try self.sessions.applyPage(reply.ticket, if (reply.data) |data| data.page else null, self.mirror.status.handle);
+        },
         .session_switch => |result| try self.finishSessionSwitch(result.switched, result.startup),
         .search => |found| {
             defer answer.deinit(self.allocator);

@@ -61,6 +61,7 @@ pub const method = struct {
     pub const page_history = "_synth/page_history";
     pub const search = "_synth/search";
     pub const project_history = "_synth/project_history";
+    pub const project_history_page = "_synth/project_history_page";
     /// The project's standing allowances. Answered with `[]Allowance`.
     pub const approvals = "_synth/approvals";
     /// Drop and add standing allowances. Answered with `[]Allowance`, as they
@@ -89,6 +90,29 @@ pub const method = struct {
 pub const ProjectHistory = struct {
     checkouts: []const Checkout,
 
+    pub const Request = struct {
+        sessionId: ?[]const u8 = null,
+        paginate: bool = false,
+    };
+
+    pub const Cursor = struct {
+        checkout_id: i64,
+        updated_at: i64,
+        public_id: []const u8,
+        row_id: i64,
+    };
+
+    pub const PageRequest = struct {
+        root: []const u8,
+        before: Cursor,
+    };
+
+    pub const Page = struct {
+        root: []const u8,
+        sessions: []const Session,
+        next: ?Cursor = null,
+    };
+
     pub const Availability = enum { present, missing, unavailable };
 
     pub const Checkout = struct {
@@ -99,6 +123,7 @@ pub const ProjectHistory = struct {
         detached: bool = false,
         availability: Availability,
         sessions: []const Session,
+        next: ?Cursor = null,
     };
 
     pub const Session = struct {

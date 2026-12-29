@@ -63,6 +63,7 @@ const max_outbox_bytes: usize = 64 * 1024 * 1024;
 
 /// Sessions `session/list` returns.
 const listed_sessions: usize = 50;
+const checkout_page_size: usize = 50;
 
 /// Where the session's provider client comes from.
 pub const Source = union(enum) {
@@ -362,7 +363,14 @@ fn perform(self: *Agent, connection: *Connection, id: ?rpc.Id, method: []const u
         const session = try self.sessionFor(request.sessionId);
         return session.setConfigOption(request, connection, asked, arena);
     }
-    if (eql(u8, method, synth.method.project_history)) return connection.reply(asked, try self.projectHistory(arena));
+    if (eql(u8, method, synth.method.project_history)) {
+        const request = try rpc.parse(synth.ProjectHistory.Request, arena, params);
+        return connection.reply(asked, try self.projectHistory(arena, request.paginate));
+    }
+    if (eql(u8, method, synth.method.project_history_page)) {
+        const request = try rpc.parse(synth.ProjectHistory.PageRequest, arena, params);
+        return connection.reply(asked, try self.projectHistoryPage(arena, request));
+    }
     if (std.mem.startsWith(u8, method, "_synth/")) return self.performSynth(connection, asked, method, params, arena);
     return error.MethodNotFound;
 }
@@ -906,24 +914,14 @@ fn answered(self: *Agent, connection: *Connection, message: rpc.Message) void {
     loop.decide(decision) catch |err| self.noticeFmt(.warning, "Could not decide: {s}", .{@errorName(err)});
 }
 
-fn projectHistory(self: *Agent, arena: std.mem.Allocator) !synth.ProjectHistory {
+fn projectHistory(self: *Agent, arena: std.mem.Allocator, paginate: bool) !synth.ProjectHistory {
     const db = self.options.db;
     const rows = try db.recentCheckouts(arena, 30);
     const checkouts = try arena.alloc(synth.ProjectHistory.Checkout, rows.len);
     for (rows, checkouts) |row, *out| {
         const availability = try directoryAvailability(self.io, row.root);
         const project = if (availability == .present) try Project.atCheckout(arena, self.io, row.root) else null;
-        const history = try db.checkoutSessions(arena, row.id);
-        const sessions = try arena.alloc(synth.ProjectHistory.Session, history.len);
-        for (history, sessions) |found, *stored| stored.* = .{
-            .handle = found.handle,
-            .title = found.title,
-            .cwd = found.cwd,
-            .live = db.isSessionHeld(found.handle),
-            .has_open_todos = found.has_open_todos,
-            .available = availability == .present and (std.mem.eql(u8, found.cwd, row.root) or
-                try directoryAvailability(self.io, found.cwd) == .present),
-        };
+        const page = try self.checkoutHistory(arena, row.root, row.id, availability, null, paginate);
         const path = row.repository_path orelse row.root;
         const label = if (std.mem.eql(u8, std.fs.path.basename(path), ".git")) std.fs.path.dirname(path) orelse path else path;
         const name = std.fs.path.basename(label);
@@ -934,10 +932,56 @@ fn projectHistory(self: *Agent, arena: std.mem.Allocator) !synth.ProjectHistory 
             .branch = if (project) |p| p.branch else null,
             .detached = if (project) |p| p.git_common_dir != null and p.branch == null else false,
             .availability = availability,
-            .sessions = sessions,
+            .sessions = page.sessions,
+            .next = page.next,
         };
     }
     return .{ .checkouts = checkouts };
+}
+
+fn projectHistoryPage(self: *Agent, arena: std.mem.Allocator, request: synth.ProjectHistory.PageRequest) !synth.ProjectHistory.Page {
+    const id = (try self.options.db.projectByRoot(request.root)) orelse return error.InvalidParams;
+    if (request.before.checkout_id != id) return error.InvalidParams;
+    const availability = try directoryAvailability(self.io, request.root);
+    return self.checkoutHistory(arena, request.root, id, availability, .{
+        .updated_at = request.before.updated_at,
+        .public_id = request.before.public_id,
+        .row_id = request.before.row_id,
+    }, true);
+}
+
+fn checkoutHistory(
+    self: *Agent,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    checkout_id: i64,
+    availability: synth.ProjectHistory.Availability,
+    before: ?Database.CheckoutCursor,
+    paginate: bool,
+) !synth.ProjectHistory.Page {
+    const db = self.options.db;
+    const history = try db.checkoutSessions(arena, checkout_id, before, if (paginate) checkout_page_size + 1 else null);
+    const count = if (paginate) @min(history.len, checkout_page_size) else history.len;
+    const sessions = try arena.alloc(synth.ProjectHistory.Session, count);
+    for (history[0..count], sessions) |found, *stored| stored.* = .{
+        .handle = found.handle,
+        .title = found.title,
+        .cwd = found.cwd,
+        .live = db.isSessionHeld(found.handle),
+        .has_open_todos = found.has_open_todos,
+        .available = availability == .present and (std.mem.eql(u8, found.cwd, root) or
+            try directoryAvailability(self.io, found.cwd) == .present),
+    };
+    const next: ?synth.ProjectHistory.Cursor = if (history.len > count) blk: {
+        const last = history[count - 1];
+        break :blk .{
+            .checkout_id = checkout_id,
+            .updated_at = last.updated_at,
+            .public_id = last.handle,
+            .row_id = last.row_id,
+        };
+    } else null;
+    return .{ .root = root, .sessions = sessions, .next = next };
 }
 
 fn directoryAvailability(io: std.Io, path: []const u8) !synth.ProjectHistory.Availability {

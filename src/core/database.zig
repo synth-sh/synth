@@ -335,17 +335,39 @@ pub const CheckoutSession = struct {
     title: []const u8,
     cwd: []const u8,
     has_open_todos: bool,
+    updated_at: i64,
+    row_id: i64,
 };
 
-pub fn checkoutSessions(self: *Database, arena: std.mem.Allocator, project_id: i64) ![]CheckoutSession {
-    var rows = try self.conn.rows(
+pub const CheckoutCursor = struct {
+    updated_at: i64,
+    public_id: []const u8,
+    row_id: i64,
+};
+
+pub fn checkoutSessions(
+    self: *Database,
+    arena: std.mem.Allocator,
+    project_id: i64,
+    before: ?CheckoutCursor,
+    limit: ?usize,
+) ![]CheckoutSession {
+    const select =
         \\SELECT s.public_id, s.title, s.cwd,
-        \\       EXISTS (SELECT 1 FROM todo WHERE session_id = s.id AND status IN ('pending', 'active'))
+        \\       EXISTS (SELECT 1 FROM todo WHERE session_id = s.id AND status IN ('pending', 'active')),
+        \\       s.updated_at, s.id
         \\FROM session s
         \\WHERE s.project_id = ? AND s.parent_tool_call IS NULL
         \\  AND EXISTS (SELECT 1 FROM message WHERE session_id = s.id)
-        \\ORDER BY s.updated_at DESC, s.public_id DESC
-    , .{project_id});
+    ;
+    const order = " ORDER BY s.updated_at DESC, s.public_id DESC, s.id DESC LIMIT ?";
+    const max_rows: i64 = if (limit) |n| @intCast(n) else -1;
+    var rows = if (before) |cursor|
+        try self.conn.rows(select ++ " AND (s.updated_at, s.public_id, s.id) < (?, ?, ?)" ++ order, .{
+            project_id, cursor.updated_at, cursor.public_id, cursor.row_id, max_rows,
+        })
+    else
+        try self.conn.rows(select ++ order, .{ project_id, max_rows });
     defer rows.deinit();
 
     var out: std.ArrayList(CheckoutSession) = .empty;
@@ -354,6 +376,8 @@ pub fn checkoutSessions(self: *Database, arena: std.mem.Allocator, project_id: i
         .title = try arena.dupe(u8, row.text(1)),
         .cwd = try arena.dupe(u8, row.text(2)),
         .has_open_todos = row.int(3) != 0,
+        .updated_at = row.int(4),
+        .row_id = row.int(5),
     });
     if (rows.err) |err| return err;
     return out.items;

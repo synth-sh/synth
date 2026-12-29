@@ -26,10 +26,11 @@ synth remote new <host> [dir]  start one there, in your home by default
 ```
 
 `/sessions` (Ctrl+S) shows recent repositories, their checkouts and branches,
-and saved sessions. Open todos are marked without hiding other sessions.
-Use ↑/↓ to select a resumable session and PgUp/PgDn to browse all rows.
-Enter resumes the selected session in its original checkout. Missing
-checkouts stay listed but cannot be resumed.
+and the newest 50 saved sessions per checkout. Open todos are marked without
+hiding other sessions. Use ↑/↓ to select a row and PgUp/PgDn to scroll loaded
+rows. Select **Load older sessions** and press Enter to see the next page for
+that checkout. Enter on a session resumes it in its original checkout.
+Missing checkouts stay listed but cannot be resumed.
 
 When local startup would open a fresh session, Synth offers the same picker
 if there's saved history. Press Esc to start fresh. `--continue` tries the
