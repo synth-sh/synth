@@ -413,6 +413,12 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
                         if (self.sessions.selectedSession()) |chosen| try self.switchSession(chosen);
                         self.sessions.close();
                     },
+                    .load_older => if (self.sessions.beginPage()) |request| {
+                        self.mirror.loadProjectPage(request.ticket, request.request) catch |err| {
+                            if (err == error.OutOfMemory) return err;
+                            try self.sessions.applyPage(request.ticket, null, self.mirror.status.handle);
+                        };
+                    },
                 }
                 return ctx.consumeAndRedraw();
             }

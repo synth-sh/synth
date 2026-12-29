@@ -17,7 +17,8 @@ allocator: std.mem.Allocator,
 arena: ?std.heap.ArenaAllocator = null,
 open: bool = false,
 startup: bool = false,
-rows: []const Row = &.{},
+rows: std.ArrayList(Row) = .empty,
+last_ticket: u64 = 0,
 selected: ?usize = null,
 scroll: usize = 0,
 visible: usize = max_rows,
@@ -26,11 +27,23 @@ const Row = union(enum) {
     repository: []const u8,
     checkout: struct { label: []const u8, parent: ?[]const u8, available: bool },
     session: struct { info: History.Session, current: bool },
+    older: Older,
 
     fn selectable(self: Row) bool {
-        return self == .session and self.session.info.available;
+        return switch (self) {
+            .session => |entry| entry.info.available,
+            .older => true,
+            else => false,
+        };
     }
 };
+
+const Older = struct {
+    request: History.PageRequest,
+    state: union(enum) { ready, loading: u64, failed } = .ready,
+};
+
+const PageLoad = struct { request: History.PageRequest, ticket: u64 };
 
 const Direction = enum { up, down };
 
@@ -44,7 +57,10 @@ pub fn deinit(self: *Picker) void {
 
 pub fn close(self: *Picker) void {
     if (self.arena) |*arena| arena.deinit();
+    self.rows.deinit(self.allocator);
+    const last_ticket = self.last_ticket;
     self.* = init(self.allocator);
+    self.last_ticket = last_ticket;
 }
 
 /// Takes ownership of the history's arena, including on error.
@@ -53,10 +69,11 @@ pub fn showProjects(self: *Picker, owned: std.heap.ArenaAllocator, history: Hist
     errdefer arena.deinit();
     const a = arena.allocator();
     var rows: std.ArrayList(Row) = .empty;
+    errdefer rows.deinit(self.allocator);
     var previous: ?i64 = null;
     for (history.checkouts) |checkout| {
         if (checkout.repository_id == null or checkout.repository_id != previous) {
-            try rows.append(a, .{ .repository = checkout.repository_name });
+            try rows.append(self.allocator, .{ .repository = checkout.repository_name });
             previous = checkout.repository_id;
         }
         const state = switch (checkout.availability) {
@@ -70,41 +87,49 @@ pub fn showProjects(self: *Picker, owned: std.heap.ArenaAllocator, history: Hist
             try std.fmt.allocPrint(a, "[{s}] {s}", .{ checkout.branch.?, name })
         else
             try std.fmt.allocPrint(a, "{s}{s}", .{ state, name });
-        try rows.append(a, .{ .checkout = .{
+        try rows.append(self.allocator, .{ .checkout = .{
             .label = label,
             .parent = std.fs.path.dirname(checkout.root),
             .available = checkout.availability == .present,
         } });
         for (checkout.sessions) |info| {
-            var session = info;
-            session.available = checkout.availability == .present and session.available;
-            try rows.append(a, .{ .session = .{ .info = session, .current = std.mem.eql(u8, current, session.handle) } });
+            try rows.append(self.allocator, sessionRow(info, current, checkout.availability == .present));
         }
+        if (checkout.next) |next| try rows.append(self.allocator, .{ .older = .{
+            .request = .{ .root = checkout.root, .before = next },
+        } });
     }
-    self.showRows(arena, rows.items, startup);
+    self.showRows(arena, rows, startup);
 }
 
 pub fn showLegacy(self: *Picker, sessions: []const Database.SessionInfo, current: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const rows = try a.alloc(Row, sessions.len);
-    for (sessions, rows) |info, *row| row.* = .{ .session = .{
+    var rows: std.ArrayList(Row) = try .initCapacity(self.allocator, sessions.len);
+    errdefer rows.deinit(self.allocator);
+    for (sessions) |info| rows.appendAssumeCapacity(.{ .session = .{
         .info = .{ .handle = try a.dupe(u8, info.public_id), .title = try a.dupe(u8, info.title), .live = info.live },
         .current = std.mem.eql(u8, info.public_id, current),
-    } };
+    } });
     self.showRows(arena, rows, false);
 }
 
-fn showRows(self: *Picker, arena: std.heap.ArenaAllocator, rows: []const Row, startup: bool) void {
+fn sessionRow(info: History.Session, current: []const u8, checkout_available: bool) Row {
+    var session = info;
+    session.available = checkout_available and info.available;
+    return .{ .session = .{ .info = session, .current = std.mem.eql(u8, current, session.handle) } };
+}
+
+fn showRows(self: *Picker, arena: std.heap.ArenaAllocator, rows: std.ArrayList(Row), startup: bool) void {
     self.close();
     self.arena = arena;
     self.rows = rows;
     self.open = true;
     self.startup = startup;
     var first: ?usize = null;
-    for (rows, 0..) |row, i| {
-        if (!row.selectable()) continue;
+    for (rows.items, 0..) |row, i| {
+        if (row != .session or !row.selectable()) continue;
         if (first == null) first = i;
         if (row.session.current) {
             first = i;
@@ -117,18 +142,89 @@ fn showRows(self: *Picker, arena: std.heap.ArenaAllocator, rows: []const Row, st
 
 pub fn selectedSession(self: *const Picker) ?History.Session {
     const i = self.selected orelse return null;
-    return if (self.rows[i].selectable()) self.rows[i].session.info else null;
+    const row = self.rows.items[i];
+    return if (row == .session and row.selectable()) row.session.info else null;
 }
 
-pub const Action = enum { none, cancel, choose };
+fn selectedOlder(self: *const Picker) ?Older {
+    const i = self.selected orelse return null;
+    const row = self.rows.items[i];
+    return if (row == .older) row.older else null;
+}
+
+pub fn beginPage(self: *Picker) ?PageLoad {
+    const older = self.selectedOlder() orelse return null;
+    if (older.state == .loading) return null;
+    self.last_ticket += 1;
+    self.rows.items[self.selected.?].older.state = .{ .loading = self.last_ticket };
+    return .{ .ticket = self.last_ticket, .request = older.request };
+}
+
+pub fn applyPage(self: *Picker, ticket: u64, reply: ?History.Page, current: []const u8) !void {
+    const index = for (self.rows.items, 0..) |row, i| {
+        if (row == .older and row.older.state == .loading and row.older.state.loading == ticket) break i;
+    } else return;
+    const older = &self.rows.items[index].older;
+    older.state = .failed;
+    const page = reply orelse return;
+    if (!std.mem.eql(u8, page.root, older.request.root)) return;
+
+    var first = index;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(self.allocator);
+    while (self.rows.items[first - 1] == .session) {
+        first -= 1;
+        try seen.put(self.allocator, self.rows.items[first].session.info.handle, {});
+    }
+    const checkout = self.rows.items[first - 1].checkout;
+    const a = self.arena.?.allocator();
+    var added: std.ArrayList(Row) = .empty;
+    defer added.deinit(self.allocator);
+    for (page.sessions) |info| {
+        const entry = try seen.getOrPut(self.allocator, info.handle);
+        if (entry.found_existing) continue;
+        var owned = info;
+        owned.handle = try a.dupe(u8, info.handle);
+        owned.title = try a.dupe(u8, info.title);
+        owned.cwd = try a.dupe(u8, info.cwd);
+        try added.append(self.allocator, sessionRow(owned, current, checkout.available));
+    }
+    const session_count = added.items.len;
+    if (page.next) |next| {
+        var cursor = next;
+        cursor.public_id = try a.dupe(u8, next.public_id);
+        try added.append(self.allocator, .{ .older = .{
+            .request = .{ .root = older.request.root, .before = cursor },
+        } });
+    }
+    try self.rows.replaceRange(self.allocator, index, 1, added.items);
+    if (self.scroll > index or (self.scroll == index and (self.selected orelse index) > index)) {
+        self.scroll = self.scroll - 1 + added.items.len;
+    }
+    if (self.selected) |i| {
+        if (i > index) {
+            self.selected = i - 1 + added.items.len;
+        } else if (i == index) {
+            self.selected = for (added.items[0..session_count], index..) |row, j| {
+                if (row.selectable()) break j;
+            } else if (session_count == 0 and page.next != null) index else null;
+        }
+    }
+    self.clampScroll();
+}
+
+pub const Action = enum { none, cancel, choose, load_older };
 
 pub fn handleKey(self: *Picker, key: vaxis.Key) Action {
     if (key.matches(vaxis.Key.escape, .{})) return .cancel;
-    if (key.matches(vaxis.Key.enter, .{})) return if (self.selectedSession() != null) .choose else .none;
+    if (key.matches(vaxis.Key.enter, .{})) {
+        if (self.selectedOlder()) |older| return if (older.state == .loading) .none else .load_older;
+        return if (self.selectedSession() != null) .choose else .none;
+    }
     if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) self.move(.up);
     if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) self.move(.down);
-    if (key.matches(vaxis.Key.page_up, .{})) self.page(.up);
-    if (key.matches(vaxis.Key.page_down, .{})) self.page(.down);
+    if (key.matches(vaxis.Key.page_up, .{})) self.scrollPage(.up);
+    if (key.matches(vaxis.Key.page_down, .{})) self.scrollPage(.down);
     return .none;
 }
 
@@ -136,16 +232,16 @@ fn move(self: *Picker, direction: Direction) void {
     const next = switch (direction) {
         .down => blk: {
             const start = if (self.selected) |i| i + 1 else self.scroll;
-            for (start..self.rows.len) |i| {
-                if (self.rows[i].selectable()) break :blk i;
+            for (start..self.rows.items.len) |i| {
+                if (self.rows.items[i].selectable()) break :blk i;
             }
             return;
         },
         .up => blk: {
-            var i = self.selected orelse @min(self.scroll + self.visible, self.rows.len);
+            var i = self.selected orelse @min(self.scroll + self.visible, self.rows.items.len);
             while (i > 0) {
                 i -= 1;
-                if (self.rows[i].selectable()) break :blk i;
+                if (self.rows.items[i].selectable()) break :blk i;
             }
             return;
         },
@@ -154,11 +250,11 @@ fn move(self: *Picker, direction: Direction) void {
     self.clampScroll();
 }
 
-fn page(self: *Picker, direction: Direction) void {
+fn scrollPage(self: *Picker, direction: Direction) void {
     const step = @max(self.visible -| 1, 1);
     self.scroll = switch (direction) {
         .up => self.scroll -| step,
-        .down => @min(self.scroll + step, self.rows.len -| self.visible),
+        .down => @min(self.scroll + step, self.rows.items.len -| self.visible),
     };
     if (self.selected) |i| {
         if (i < self.scroll or i >= self.scroll + self.visible) self.selected = null;
@@ -166,7 +262,7 @@ fn page(self: *Picker, direction: Direction) void {
 }
 
 fn clampScroll(self: *Picker) void {
-    self.scroll = @min(self.scroll, self.rows.len -| self.visible);
+    self.scroll = @min(self.scroll, self.rows.items.len -| self.visible);
     if (self.selected) |i| {
         self.scroll = @min(self.scroll, i);
         if (i >= self.scroll + self.visible) self.scroll = i - self.visible + 1;
@@ -182,7 +278,7 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
     if (!self.open or size.width < 24 or size.height < 7) return null;
     self.visible = @min(max_rows, size.height - 6);
     self.clampScroll();
-    const rows = @min(self.rows.len, self.visible);
+    const rows = @min(self.rows.items.len, self.visible);
     const height: u16 = @intCast(@max(rows, 1) + 6);
     const width = @min(box_width, size.width - 4);
     const surface = try w.surfaceClamped(ctx.arena, parent, .{ .width = width, .height = height });
@@ -192,7 +288,7 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
     w.writeTextRight(surface, 1, pad, "esc", theme.on_card(theme.fg_dim).cell);
     if (rows == 0) _ = w.writeText(surface, pad, 3, "nothing saved yet", theme.on_card(theme.fg_dim).cell);
 
-    for (self.rows[self.scroll..][0..rows], self.scroll..) |entry, i| {
+    for (self.rows.items[self.scroll..][0..rows], self.scroll..) |entry, i| {
         const row: u16 = @intCast(3 + i - self.scroll);
         const chosen = i == self.selected;
         const base = if (chosen) theme.card.withBg(theme.surface_alt) else theme.card;
@@ -212,6 +308,14 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
                     }
                 }
             },
+            .older => |older| {
+                const label = switch (older.state) {
+                    .ready => "Load older sessions",
+                    .loading => "Loading older sessions…",
+                    .failed => "Retry loading older sessions",
+                };
+                _ = w.writeText(surface, pad + 4, row, clip(label, width - 2 * pad - 4), base.withFg(if (older.state == .loading) theme.fg_dim else theme.accent_alt).cell);
+            },
             .session => |session| {
                 const info = session.info;
                 const badge: []const u8 = if (!info.available) "unavailable" else if (info.has_open_todos and info.live) "running · open todos" else if (info.has_open_todos) "open todos" else if (info.live) "running" else "";
@@ -230,7 +334,12 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
         }
     }
 
-    const hint: []const u8 = if (self.selectedSession() != null) "↑↓ select   enter open   PgUp/Dn scroll" else "PgUp/Dn scroll   ↑↓ select";
+    const hint: []const u8 = if (self.selectedOlder()) |older|
+        if (older.state == .loading) "PgUp/Dn scroll   ↑↓ select" else "↑↓ select   enter load   PgUp/Dn scroll"
+    else if (self.selectedSession() != null)
+        "↑↓ select   enter open   PgUp/Dn scroll"
+    else
+        "PgUp/Dn scroll   ↑↓ select";
     _ = w.writeText(surface, pad, height - 2, clip(hint, width - 2 * pad), theme.on_card(theme.fg_dim).cell);
     return .{ .surface = surface, .origin = .{ .row = (size.height - height) / 2, .col = (size.width - width) / 2 } };
 }
@@ -265,8 +374,8 @@ test "group headings and missing checkouts cannot be opened" {
             .{ .handle = "ses_other", .title = "other" },
         } },
     } }, "ses_main", false);
-    try testing.expectEqual(@as(usize, 8), picker.rows.len);
-    try testing.expectEqualStrings("[missing] topic", picker.rows[3].checkout.label);
+    try testing.expectEqual(@as(usize, 8), picker.rows.items.len);
+    try testing.expectEqualStrings("[missing] topic", picker.rows.items[3].checkout.label);
     try testing.expectEqualStrings("ses_main", picker.selectedSession().?.handle);
     _ = picker.handleKey(.{ .codepoint = vaxis.Key.down });
     try testing.expectEqualStrings("ses_other", picker.selectedSession().?.handle);
@@ -278,7 +387,8 @@ test "group headings and missing checkouts cannot be opened" {
 test "the cursor clamps and the window follows it" {
     var picker = init(std.testing.allocator);
     const rows: [15]Row = @splat(.{ .session = .{ .current = false, .info = .{ .handle = "ses", .title = "" } } });
-    picker.rows = &rows;
+    defer picker.deinit();
+    try picker.rows.appendSlice(picker.allocator, &rows);
     picker.selected = 0;
     picker.move(.up);
     try std.testing.expectEqual(@as(?usize, 0), picker.selected);
@@ -298,7 +408,8 @@ test "paging keeps unavailable history browsable without selecting it" {
         .available = false,
     } } });
     rows[0].session.info.available = true;
-    picker.rows = &rows;
+    defer picker.deinit();
+    try picker.rows.appendSlice(picker.allocator, &rows);
     picker.selected = 0;
     _ = picker.handleKey(.{ .codepoint = vaxis.Key.page_down });
     try testing.expectEqual(max_rows - 1, picker.scroll);
@@ -309,6 +420,100 @@ test "paging keeps unavailable history browsable without selecting it" {
     picker.move(.up);
     try testing.expectEqual(@as(?usize, 0), picker.selected);
     try testing.expectEqual(@as(usize, 0), picker.scroll);
+}
+
+test "loading older sessions inserts only new rows without moving a later selection" {
+    const testing = std.testing;
+    var picker = init(testing.allocator);
+    defer picker.deinit();
+    try picker.showProjects(.init(testing.allocator), .{ .checkouts = &.{
+        .{
+            .root = "/main",
+            .repository_id = 1,
+            .repository_name = "repo",
+            .availability = .present,
+            .sessions = &.{.{ .handle = "new", .title = "" }},
+            .next = .{ .checkout_id = 1, .updated_at = 2, .public_id = "new", .row_id = 3 },
+        },
+        .{
+            .root = "/other",
+            .repository_id = 1,
+            .repository_name = "repo",
+            .availability = .present,
+            .sessions = &.{.{ .handle = "other", .title = "" }},
+        },
+    } }, "new", false);
+    picker.visible = 2;
+    const enter: vaxis.Key = .{ .codepoint = vaxis.Key.enter };
+    picker.move(.down);
+    try testing.expectEqual(Action.load_older, picker.handleKey(enter));
+    const load = picker.beginPage().?;
+    try testing.expectEqualStrings("/main", load.request.root);
+    try testing.expectEqual(Action.none, picker.handleKey(enter));
+    try testing.expect(picker.beginPage() == null);
+    picker.move(.down);
+    const offset = picker.selected.? - picker.scroll;
+    try picker.applyPage(load.ticket, .{ .root = "/main", .sessions = &.{
+        .{ .handle = "new", .title = "duplicate" },
+        .{ .handle = "older", .title = "older", .has_open_todos = true },
+        .{ .handle = "older", .title = "duplicate" },
+        .{ .handle = "oldest", .title = "oldest" },
+    } }, "new");
+    try testing.expectEqualStrings("other", picker.selectedSession().?.handle);
+    try testing.expectEqual(offset, picker.selected.? - picker.scroll);
+    try testing.expectEqual(@as(usize, 7), picker.rows.items.len);
+    picker.move(.up);
+    try testing.expectEqualStrings("oldest", picker.selectedSession().?.handle);
+    picker.move(.up);
+    try testing.expectEqualStrings("older", picker.selectedSession().?.handle);
+    try testing.expect(picker.selectedSession().?.has_open_todos);
+    picker.move(.up);
+    try testing.expectEqualStrings("new", picker.selectedSession().?.handle);
+}
+
+test "a missing checkout can load older rows, retry and ignore a reply from a previous picker" {
+    const testing = std.testing;
+    const history: History = .{ .checkouts = &.{.{
+        .root = "/missing",
+        .repository_name = "repo",
+        .availability = .missing,
+        .sessions = &.{.{ .handle = "new", .title = "" }},
+        .next = .{ .checkout_id = 1, .updated_at = 2, .public_id = "new", .row_id = 2 },
+    }} };
+    const continuation: History.Page = .{
+        .root = "/missing",
+        .sessions = &.{.{ .handle = "old", .title = "", .has_open_todos = true }},
+        .next = .{ .checkout_id = 1, .updated_at = 1, .public_id = "old", .row_id = 1 },
+    };
+    var picker = init(testing.allocator);
+    defer picker.deinit();
+    try picker.showProjects(.init(testing.allocator), history, "", false);
+    picker.move(.down);
+    const stale = picker.beginPage().?;
+    picker.close();
+    try picker.showProjects(.init(testing.allocator), history, "", true);
+    picker.move(.down);
+    const failed = picker.beginPage().?;
+    try picker.applyPage(stale.ticket, continuation, "");
+    try testing.expectEqual(@as(usize, 4), picker.rows.items.len);
+    try testing.expectEqual(failed.ticket, picker.selectedOlder().?.state.loading);
+    try picker.applyPage(failed.ticket, null, "");
+    try testing.expect(picker.selectedOlder().?.state == .failed);
+    const retry = picker.beginPage().?;
+    try testing.expectEqualDeep(failed.request, retry.request);
+    try picker.applyPage(retry.ticket, continuation, "");
+    try testing.expectEqual(@as(usize, 5), picker.rows.items.len);
+    const row = picker.rows.items[3];
+    try testing.expect(row.session.info.has_open_todos);
+    try testing.expect(!row.selectable());
+    try testing.expect(picker.selectedSession() == null);
+    picker.move(.down);
+    const last = picker.beginPage().?;
+    try testing.expectEqualStrings("old", last.request.before.public_id);
+    try picker.applyPage(last.ticket, .{ .root = "/missing", .sessions = &.{} }, "");
+    try testing.expectEqual(@as(usize, 4), picker.rows.items.len);
+    try testing.expect(picker.selectedOlder() == null);
+    try testing.expect(picker.startup);
 }
 
 test "the box fits its viewport, however many sessions" {
@@ -328,7 +533,8 @@ test "the box fits its viewport, however many sessions" {
     } } });
     for ([_]usize{ 0, 1, 9, 10, 11, 30 }) |count| {
         var picker = init(testing.allocator);
-        picker.rows = rows[0..count];
+        defer picker.deinit();
+        try picker.rows.appendSlice(picker.allocator, rows[0..count]);
         picker.open = true;
         var height: u16 = 0;
         while (height <= 40) : (height += 3) {
