@@ -40,7 +40,7 @@ const reading: []const []const u8 = &.{ "read", "list", "glob", "grep", "ask_use
 /// multi-round search is exactly what plan and review modes spend their steps
 /// on. `task` itself is deliberately absent from `reading`, which is what stops
 /// a subagent starting another.
-const reading_and_delegating: []const []const u8 = reading ++ &[_][]const u8{"task"};
+const reading_and_delegating: []const []const u8 = reading ++ &[_][]const u8{ "task", "update_handoff" };
 
 pub const all: []const Agent = &.{
     .{

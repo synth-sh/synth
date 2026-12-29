@@ -957,10 +957,21 @@ fn writeMessages(
     );
     try w.writeAll("}");
 
-    for (kept) |msg| {
+    for (kept, 0..) |msg, i| {
         if (msg.role == .system or msg.role == .summary) continue;
         try w.writeByte(',');
         try self.writeMessage(arena, w, msg);
+        if (msg.role != .assistant) continue;
+        // Chat Completions requires an output even when a crash interrupted the batch.
+        for (msg.tool_calls, 0..) |call, index| {
+            if (window.toolResult(kept[i + 1 ..], call.id) != null) continue;
+            try w.writeByte(',');
+            try self.writeMessage(arena, w, .{
+                .role = .tool,
+                .tool_call_id = try wireCallId(arena, call, index),
+                .text = if (call.status.isSettled()) call.result orelse "No saved tool output." else "Interrupted before the result was saved; execution is unverified.",
+            });
+        }
     }
 
     if (turn.instruction.len > 0) {
@@ -1018,16 +1029,18 @@ fn writeMessage(
     }
 }
 
+fn wireCallId(arena: std.mem.Allocator, call: Conversation.ToolCall, index: usize) ![]const u8 {
+    if (call.id.len > 0) return call.id;
+    return std.fmt.allocPrint(arena, "call_{d}", .{index});
+}
+
 fn writeToolCall(
     arena: std.mem.Allocator,
     w: *std.Io.Writer,
     call: Conversation.ToolCall,
     index: usize,
 ) !void {
-    const id = if (call.id.len > 0)
-        call.id
-    else
-        try std.fmt.allocPrint(arena, "call_{d}", .{index});
+    const id = try wireCallId(arena, call, index);
 
     try w.writeAll("{\"type\":\"function\",\"id\":");
     try std.json.Stringify.encodeJsonString(id, .{}, w);
@@ -1495,6 +1508,31 @@ test "a request carries the transcript in the shape the API expects" {
     try testing.expectEqualStrings("tool", result.get("role").?.string);
     try testing.expectEqualStrings("call_abc", result.get("tool_call_id").?.string);
     try testing.expectEqualStrings("build.zig", result.get("content").?.string);
+}
+
+test "an interrupted tool batch can be sent again without pretending its commands ran" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var convo: Conversation = .init(testing.allocator);
+    defer convo.deinit();
+    var calls = [_]Conversation.ToolCall{
+        .{ .id = "settled", .name = "bash", .arguments = "{}", .status = .ok, .result = "saved output" },
+        .{ .id = "interrupted", .name = "bash", .arguments = "{}", .status = .running },
+    };
+    try convo.add(.user, "work");
+    _ = try convo.append(.{ .role = .assistant, .text = "", .tool_calls = &calls });
+    try convo.add(.user, "continue");
+    var backend: OpenAIProvider = .{ .allocator = arena, .io = testing.io, .host = "http://localhost:1234", .model = "local-model" };
+    const body = try backend.buildRequest(arena, &convo, .{ .system = "system" });
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const messages = parsed.object.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 6), messages.len);
+    try testing.expectEqualStrings("settled", messages[3].object.get("tool_call_id").?.string);
+    try testing.expectEqualStrings("saved output", messages[3].object.get("content").?.string);
+    try testing.expectEqualStrings("interrupted", messages[4].object.get("tool_call_id").?.string);
+    try testing.expect(std.mem.indexOf(u8, messages[4].object.get("content").?.string, "unverified") != null);
+    try testing.expectEqual(@as(usize, 3), convo.messages.items.len);
 }
 
 test "an instruction rides along without joining the transcript" {

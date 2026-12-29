@@ -5,6 +5,7 @@ const std = @import("std");
 const ansi = @import("../core/ansi.zig");
 const ask = @import("ask.zig");
 const filesystem = @import("filesystem.zig");
+const handoff = @import("handoff.zig");
 const shell = @import("shell.zig");
 const task = @import("task.zig");
 const todo = @import("todo.zig");
@@ -31,6 +32,7 @@ pub fn init(allocator: std.mem.Allocator) !Registry {
     for (task.all) |t| try self.register(t);
     for (ask.all) |t| try self.register(t);
     for (todo.all) |t| try self.register(t);
+    try self.register(handoff.definition);
     for (web.all) |t| try self.register(t);
 
     return self;
@@ -179,7 +181,7 @@ test "schema is valid JSON the model can be shown" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
     defer parsed.deinit();
 
-    try std.testing.expectEqual(@as(usize, 12), parsed.value.array.items.len);
+    try std.testing.expectEqual(@as(usize, 13), parsed.value.array.items.len);
 }
 
 test "unknown tools and bad arguments come back as errors, not failures" {
