@@ -21,6 +21,22 @@ pub const version: u32 = 2;
 
 /// What a client puts under `_meta.synth` on `initialize` to be sent this
 /// extension, and what the agent answers with.
+pub const SessionHandoff = struct {
+    pub const Request = struct {
+        handle: []const u8,
+        action: enum { view, edit, clear } = .view,
+        edited: []const u8 = "",
+        expected: ?[]const u8 = null,
+    };
+
+    pub const Preview = struct {
+        handle: []const u8,
+        text: []const u8,
+        editable: []const u8,
+        revision: ?[]const u8 = null,
+    };
+};
+
 pub const Hello = struct {
     protocol: u32,
     browser: bool = false,
@@ -62,6 +78,7 @@ pub const method = struct {
     pub const search = "_synth/search";
     pub const project_history = "_synth/project_history";
     pub const project_history_page = "_synth/project_history_page";
+    pub const session_handoff = "_synth/session_handoff";
     /// The project's standing allowances. Answered with `[]Allowance`.
     pub const approvals = "_synth/approvals";
     /// Drop and add standing allowances. Answered with `[]Allowance`, as they

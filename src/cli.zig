@@ -40,6 +40,7 @@ pub const Command = union(enum) {
 
     pub const Run = struct {
         message: []const u8,
+        session: ?[]const u8 = null,
         /// Approve calls that would otherwise prompt. Without it a headless
         /// turn denies them, so it can read but not write or run commands.
         allow: bool = false,
@@ -70,6 +71,9 @@ pub const Command = union(enum) {
         show: []const u8,
         remove: []const u8,
         search: []const u8,
+        handoff: struct { action: HandoffAction, handle: []const u8 },
+
+        pub const HandoffAction = enum { edit, clear };
     };
 
     /// Looking after the database the transcripts live in.
@@ -108,8 +112,9 @@ const mcp_params = clap.parseParamsComptime(
 
 const session_params = clap.parseParamsComptime(
     \\-h, --help    show this help and exit
-    \\<str>         list, show <id>, rm <id>, or search <text>
-    \\<str>         the session handle, or the text to search for
+    \\<str>         list, show, rm, search, or handoff
+    \\<str>         the argument, or handoff action edit/clear
+    \\<str>         the handle for handoff edit/clear
     \\
 );
 
@@ -124,6 +129,7 @@ const remote_params = clap.parseParamsComptime(
 const run_params = clap.parseParamsComptime(
     \\-h, --help     show this help and exit
     \\--allow        approve tool calls that would otherwise be denied
+    \\--session <str> resume this saved session
     \\<str>...       the prompt
     \\
 );
@@ -318,14 +324,21 @@ fn parseSession(
     if (res.args.help != 0) return .{ .help = .session };
 
     const verb = res.positionals[0] orelse return .{ .session = .list };
-    const Verb = enum { list, ls, show, rm, delete, search, grep };
+    const Verb = enum { list, ls, show, rm, delete, search, grep, handoff };
     const known_verb = std.meta.stringToEnum(Verb, verb) orelse try reject(init.io, .session, "unknown session command: '{s}'", .{verb});
+    if (known_verb == .handoff) {
+        const verb_arg = res.positionals[1] orelse try reject(init.io, .session, "session handoff needs edit or clear", .{});
+        const action = std.meta.stringToEnum(Command.Session.HandoffAction, verb_arg) orelse try reject(init.io, .session, "unknown handoff action: '{s}'", .{verb_arg});
+        const handle = res.positionals[2] orelse try reject(init.io, .session, "session handoff {s} needs a session handle", .{verb_arg});
+        return .{ .session = .{ .handoff = .{ .action = action, .handle = try allocator.dupe(u8, handle) } } };
+    }
+    if (res.positionals[2] != null) try reject(init.io, .session, "too many arguments for session {s}", .{verb});
     if (known_verb == .list or known_verb == .ls) return .{ .session = .list };
 
     const argument = if (known_verb == .search or known_verb == .grep) "the text to search for" else "a session handle";
     const handle = try allocator.dupe(u8, res.positionals[1] orelse try reject(init.io, .session, "session {s} needs {s}", .{ verb, argument }));
     return .{ .session = switch (known_verb) {
-        .list, .ls => unreachable,
+        .list, .ls, .handoff => unreachable,
         .show => .{ .show = handle },
         .rm, .delete => .{ .remove = handle },
         .search, .grep => .{ .search = handle },
@@ -372,6 +385,7 @@ fn parseRun(
     return .{
         .run = .{
             .message = try std.mem.join(allocator, " ", words),
+            .session = try dupeOptional(allocator, res.args.session),
             .allow = res.args.allow != 0,
         },
     };
@@ -419,9 +433,10 @@ const help_sections: []const Section = &.{
         .invocation = true,
         .rows = &.{
             .{ .left = "[project]", .right = "start the TUI (default)" },
-            .{ .left = "run [--allow] <message>", .right = "one headless turn, no TUI" },
+            .{ .left = "run [--allow] [--session <id>] <message>", .right = "one headless turn, no TUI" },
             .{ .left = "session list", .right = "sessions for this project, newest first" },
-            .{ .left = "session show <id>", .right = "print a session's transcript" },
+            .{ .left = "session show <id>", .right = "print a session's handoff and transcript" },
+            .{ .left = "session handoff edit|clear <id>", .right = "edit or clear a saved session handoff" },
             .{ .left = "session rm <id>", .right = "delete a session" },
             .{ .left = "session search <text>", .right = "find messages in this project's transcripts" },
             .{ .left = "mcp list", .right = "configured MCP servers and their state" },

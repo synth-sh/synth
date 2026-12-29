@@ -413,6 +413,23 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
                         if (self.sessions.selectedSession()) |chosen| try self.switchSession(chosen);
                         self.sessions.close();
                     },
+                    .preview => if (self.sessions.beginPreview()) |request| {
+                        self.mirror.sessionHandoff(request.ticket, request.request) catch |err| {
+                            self.sessions.preview_ticket = null;
+                            if (err == error.OutOfMemory) return err;
+                        };
+                    },
+                    .edit_handoff => if (self.app != null) {
+                        self.edit_requested = true;
+                        ctx.quit = true;
+                    },
+                    .clear_handoff => if (self.sessions.changePreview(.clear, "")) |request| {
+                        self.mirror.sessionHandoff(request.ticket, request.request) catch |err| {
+                            self.sessions.preview_ticket = null;
+                            if (err == error.OutOfMemory) return err;
+                            try self.notification.show(ctx, .info, "Could not clear the handoff");
+                        };
+                    },
                     .load_older => if (self.sessions.beginPage()) |request| {
                         self.mirror.loadProjectPage(request.ticket, request.request) catch |err| {
                             if (err == error.OutOfMemory) return err;

@@ -26,7 +26,9 @@ const red = "\x1b[31m";
 const reset = terminal.reset;
 
 /// One headless turn: same loop and provider as the TUI, printing to stdout.
-pub fn run(init: std.process.Init, prompt: []const u8, allow_mutating: bool) !void {
+pub fn run(init: std.process.Init, options: @import("cli.zig").Command.Run) !void {
+    const prompt = options.message;
+    const allow_mutating = options.allow;
     const io = init.io;
     const allocator = init.gpa;
 
@@ -50,8 +52,15 @@ pub fn run(init: std.process.Init, prompt: []const u8, allow_mutating: bool) !vo
     defer arena_state.deinit();
     const active = try catalog.resolve(arena_state.allocator(), &db, &config, &auth);
 
+    const arena = arena_state.allocator();
+    var fresh: [Database.public_id_bytes]u8 = undefined;
+    const handle = options.session orelse db.newPublicId(&fresh);
+    const lock = try db.lockSession(handle);
+    defer lock.release(io);
+    const id = if (options.session != null) try db.sessionByHandle(handle) orelse return error.UnknownSession else null;
+    const checkout = if (id) |stored| try db.sessionCheckout(stored, arena) else null;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try std.process.currentPath(io, &path_buf);
+    const cwd = if (id) |stored| try db.sessionCwd(stored, arena) else path_buf[0..try std.process.currentPath(io, &path_buf)];
 
     const mcp_auth_path = try Config.defaultMcpAuthPath(allocator, init.environ_map);
     defer allocator.free(mcp_auth_path);
@@ -88,7 +97,8 @@ pub fn run(init: std.process.Init, prompt: []const u8, allow_mutating: bool) !vo
         .provider = backend.provider(),
         .backend = &backend,
         .provider_id = active.entry.id,
-        .cwd = path_buf[0..n],
+        .cwd = cwd,
+        .expected_project_root = checkout,
         .home = init.environ_map.get("HOME"),
         .db = &db,
         .mcp_auth = &mcp_auth,
@@ -99,6 +109,11 @@ pub fn run(init: std.process.Init, prompt: []const u8, allow_mutating: bool) !vo
     loop.stream_display = false;
     const convo = &stack.convo;
     const runner = &stack.runner;
+    if (id) |stored| {
+        try loop.resumeSession(stored, 100);
+    } else {
+        loop.session_public_id = handle;
+    }
     if (!allow_mutating) loop.setApprovals(.ask);
     const started = loop.approvals;
 
@@ -125,9 +140,8 @@ pub fn run(init: std.process.Init, prompt: []const u8, allow_mutating: bool) !vo
     try terminal.writeTranscriptLine(out, "you", prompt);
     try out.flush();
 
+    var printed = convo.next_seq;
     try loop.submit(prompt, .{});
-
-    var printed: usize = 0;
     while (loop.isBusy() or runner.busy()) {
         _ = try runner.poll();
         _ = try loop.poll();
@@ -196,9 +210,9 @@ test "a headless run answers for a person only where --allow says it may" {
 }
 
 /// Print any messages added since last time. Returns the new watermark.
-fn report(out: *std.Io.Writer, convo: *Conversation, from: usize) !usize {
-    const messages = convo.messages.items;
-    for (messages[from..]) |msg| {
+fn report(out: *std.Io.Writer, convo: *Conversation, from: u64) !u64 {
+    for (convo.messages.items) |msg| {
+        if (msg.seq < from) continue;
         switch (msg.role) {
             .user, .system => {},
             .summary => try out.print("{s}  {s}{s}\n", .{ dim, msg.text, reset }),
@@ -228,7 +242,7 @@ fn report(out: *std.Io.Writer, convo: *Conversation, from: usize) !usize {
         }
     }
     try out.flush();
-    return messages.len;
+    return convo.next_seq;
 }
 
 fn firstLine(text: []const u8) []const u8 {

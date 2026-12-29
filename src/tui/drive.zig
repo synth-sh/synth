@@ -121,7 +121,11 @@ pub fn drive(
             try std.posix.tcsetattr(app.tty.fd.handle, .FLUSH, app.tty.termios);
         }
 
-        try editDraft(model, init.environ_map);
+        if (model.sessions.preview_open) {
+            try editHandoff(model, init.environ_map);
+        } else {
+            try editDraft(model, init.environ_map);
+        }
 
         if (builtin.os.tag != .windows and !builtin.is_test) {
             _ = try vaxis.Tty.makeRaw(app.tty.fd.handle);
@@ -133,6 +137,27 @@ pub fn drive(
         .handle = try init.arena.allocator().dupe(u8, mirror.status.handle),
         .spoken = mirror.spoken,
         .detached = mirror.detached,
+    };
+}
+
+fn editHandoff(model: *Model, environ: *std.process.Environ.Map) !void {
+    const preview = model.sessions.preview orelse return;
+    const edited = editor.edit(model.allocator, model.io, environ, preview.editable) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        model.editor_notice = switch (err) {
+            editor.Error.NoEditor => "Set $EDITOR to edit a handoff",
+            editor.Error.EditorFailed => "The editor exited without saving",
+            else => "Could not edit the handoff",
+        };
+        return;
+    };
+    defer model.allocator.free(edited);
+    if (std.mem.eql(u8, preview.editable, edited)) return;
+    const request = model.sessions.changePreview(.edit, edited) orelse return;
+    model.mirror.sessionHandoff(request.ticket, request.request) catch |err| {
+        model.sessions.preview_ticket = null;
+        if (err == error.OutOfMemory) return err;
+        model.editor_notice = "Could not save the handoff";
     };
 }
 

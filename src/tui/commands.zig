@@ -263,6 +263,10 @@ pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) 
             defer answer.deinit(self.allocator);
             try self.sessions.applyPage(reply.ticket, if (reply.data) |data| data.page else null, self.mirror.status.handle);
         },
+        .handoff => |reply| {
+            self.sessions.applyPreview(reply.ticket, reply.arena, reply.preview);
+            ctx.redraw = true;
+        },
         .session_switch => |result| try self.finishSessionSwitch(result.switched, result.startup),
         .search => |found| {
             defer answer.deinit(self.allocator);

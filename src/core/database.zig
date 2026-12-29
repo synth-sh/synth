@@ -1341,6 +1341,63 @@ fn linkUnlinkedResults(allocator: std.mem.Allocator, newest_first: []Conversatio
     }
 }
 
+pub const Handoff = @import("handoff.zig");
+
+pub fn saveHandoff(self: *Database, arena: std.mem.Allocator, session_id: i64, draft: Handoff.Draft) !void {
+    try draft.validate();
+    const body = try std.json.Stringify.valueAlloc(arena, draft, .{});
+    try self.conn.exec(
+        "INSERT INTO session_handoff VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET body = excluded.body",
+        .{ session_id, body },
+    );
+}
+
+pub fn loadHandoff(self: *Database, arena: std.mem.Allocator, session_id: i64) !?Handoff.Draft {
+    const row = try self.conn.row("SELECT body FROM session_handoff WHERE session_id = ?", .{session_id}) orelse return null;
+    defer row.deinit();
+    return try std.json.parseFromSliceLeaky(Handoff.Draft, arena, row.text(0), .{ .allocate = .alloc_always });
+}
+
+pub fn editHandoff(self: *Database, arena: std.mem.Allocator, session_id: i64, notes: Handoff.Notes) !void {
+    var draft = try self.loadHandoff(arena, session_id) orelse Handoff.Draft{ .notes = .{} };
+    draft.notes = notes;
+    try self.saveHandoff(arena, session_id, draft);
+}
+
+pub fn clearHandoff(self: *Database, session_id: i64) !void {
+    try self.conn.exec("DELETE FROM session_handoff WHERE session_id = ?", .{session_id});
+}
+
+pub fn handoffView(self: *Database, arena: std.mem.Allocator, session_id: i64) !?Handoff.View {
+    const draft = try self.loadHandoff(arena, session_id) orelse return null;
+    return try self.handoffViewFor(arena, session_id, draft);
+}
+
+pub fn handoffViewFor(self: *Database, arena: std.mem.Allocator, session_id: i64, draft: Handoff.Draft) !Handoff.View {
+    const checks = try arena.alloc(Handoff.Check, draft.checks.len);
+    for (draft.checks, checks) |command, *check| check.* = try self.handoffCheck(arena, session_id, command);
+    return .{ .notes = draft.notes, .checks = checks, .todos = try self.loadTodos(arena, session_id) };
+}
+
+fn handoffCheck(self: *Database, arena: std.mem.Allocator, session_id: i64, command: []const u8) !Handoff.Check {
+    const row = try self.conn.row(
+        \\SELECT t.status, COALESCE(b.body, t.result, '')
+        \\FROM message m JOIN tool_call t ON t.message_id = m.id
+        \\LEFT JOIN blob b ON b.message_id = m.id AND b.seq = t.seq AND b.kind = 'hook_original_tool_result'
+        \\WHERE m.session_id = ? AND t.name = 'bash'
+        \\AND CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments, '$.command') END = ?
+        \\ORDER BY m.seq DESC, t.seq DESC LIMIT 1
+    , .{ session_id, command }) orelse return .{ .command = command, .status = .unverified };
+    defer row.deinit();
+    const status: @FieldType(Handoff.Check, "status") = if (std.mem.eql(u8, row.text(0), "ok")) .passed else if (std.mem.eql(u8, row.text(0), "failed")) .failed else .unverified;
+    if (status == .unverified) return .{ .command = command, .status = status };
+    return .{
+        .command = command,
+        .status = status,
+        .result = try arena.dupe(u8, Handoff.previewBytes(row.text(1), 160)),
+    };
+}
+
 /// Replace a session's steps with `items`. The list is rewritten whole, the
 /// same way the model sends it, so there is no partial state to reconcile.
 pub fn setTodos(self: *Database, session_id: i64, items: []const Todo.Item) !void {
@@ -2316,6 +2373,47 @@ fn expectApprovals(db: *Database, project_id: i64, wanted: []const []const u8) !
         defer allocator.free(got);
         try std.testing.expectEqualStrings(want, got);
     }
+}
+
+test "handoff survives reopening and verifies only completed checks in its session" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    const path = try std.fs.path.join(arena, &.{ buf[0..n], "handoff.db" });
+    const id = blk: {
+        var db = try init(std.testing.allocator, std.testing.io, path);
+        defer db.deinit();
+        const project = try db.resolveProject("/repo", "repo");
+        const id = try db.createSession(project, "/repo", "model");
+        const other = try db.createSession(project, "/repo", "model");
+        try db.saveHandoff(arena, id, .{ .notes = .{ .next_action = "Finish docs" }, .checks = &.{ "zig build", "zig build test", "zig fmt", "zig env" } });
+        try db.setTodos(id, &.{.{ .text = "Docs", .status = .active }});
+        const m = try db.appendMessage(id, 0, "assistant", "", null, 0, null);
+        _ = try db.appendToolCall(m, 0, "1", "bash", "{\"command\":\"zig build\"}", "ok", "built", 5, null);
+        _ = try db.appendToolCall(m, 1, "2", "bash", "{\"command\":\"zig fmt\"}", "ok", "formatted", 9, null);
+        _ = try db.appendToolCall(m, 2, "3", "bash", "{\"command\":\"zig fmt\"}", "failed", "failed", 6, null);
+        _ = try db.appendToolCall(m, 3, "4", "bash", "{\"command\":\"zig env\"}", "running", null, 0, null);
+        const unrelated = try db.appendMessage(other, 0, "assistant", "", null, 0, null);
+        _ = try db.appendToolCall(unrelated, 0, "1", "bash", "{\"command\":\"zig build test\"}", "ok", "passed", 6, null);
+        try std.testing.expect((try db.loadHandoff(arena, other)) == null);
+        break :blk id;
+    };
+    var db = try init(std.testing.allocator, std.testing.io, path);
+    defer db.deinit();
+    const view = (try db.handoffView(arena, id)).?;
+    try std.testing.expectEqualStrings("Finish docs", view.notes.next_action);
+    try std.testing.expectEqualStrings("Docs", view.todos[0].text);
+    try std.testing.expectEqual(.passed, view.checks[0].status);
+    try std.testing.expectEqualStrings("built", view.checks[0].result);
+    try std.testing.expectEqual(.unverified, view.checks[1].status);
+    try std.testing.expectEqual(.failed, view.checks[2].status);
+    try std.testing.expectEqual(.unverified, view.checks[3].status);
+    try db.clearHandoff(id);
+    try std.testing.expect((try db.loadHandoff(arena, id)) == null);
 }
 
 test "loadMessages pages older messages back with tool calls and reasoning" {
