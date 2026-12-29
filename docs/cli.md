@@ -31,7 +31,9 @@ and the newest 50 saved sessions per checkout. Open todos are marked without
 hiding other sessions. Use ↑/↓ to select a row and PgUp/PgDn to scroll loaded
 rows. Select **Load older sessions** and press Enter to see the next page for
 that checkout. Enter on a session resumes it in its original checkout.
-Missing checkouts stay listed but cannot be resumed.
+Missing checkouts stay listed but cannot be resumed. Press `h` on a session
+row to view its handoff, `e` in the preview to edit the notes with `$VISUAL`
+or `$EDITOR`, or `c` twice to clear it. Esc returns to the picker.
 
 When local startup would open a fresh session, Synth offers the same picker
 if there's saved history. Press Esc to start fresh. `--continue` tries the
@@ -53,11 +55,11 @@ that session. Unrun or interrupted checks stay unverified. Open work comes
 from the session's existing todos.
 
 `synth session show <id>` prints the handoff before the transcript. Use
-`synth session handoff edit <id>` to edit the notes as Markdown. Keep the four
-headings and edit the text below them.
+`synth session handoff edit <id>` or `e` in the picker preview to edit the
+notes as Markdown. Keep the four headings and edit the text below them.
 Check evidence is read-only. Use `synth session handoff clear <id>` to remove
-the handoff. If a session is open, stop the session before editing or clearing
-its handoff from the CLI.
+the handoff. If a session is open, use the owning TUI's picker or stop the
+session first.
 `/compact` keeps the handoff; `/clear` starts fresh without touching it.
 
 ## ACP

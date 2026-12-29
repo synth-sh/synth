@@ -371,6 +371,11 @@ fn perform(self: *Agent, connection: *Connection, id: ?rpc.Id, method: []const u
         const request = try rpc.parse(synth.ProjectHistory.PageRequest, arena, params);
         return connection.reply(asked, try self.projectHistoryPage(arena, request));
     }
+    if (eql(u8, method, synth.method.session_handoff)) {
+        const request = try rpc.parse(synth.SessionHandoff.Request, arena, params);
+        if (connection.guest) _ = try self.sessionFor(request.handle);
+        return connection.reply(asked, try self.sessionHandoff(arena, request));
+    }
     if (std.mem.startsWith(u8, method, "_synth/")) return self.performSynth(connection, asked, method, params, arena);
     return error.MethodNotFound;
 }
@@ -914,6 +919,46 @@ fn answered(self: *Agent, connection: *Connection, message: rpc.Message) void {
     loop.decide(decision) catch |err| self.noticeFmt(.warning, "Could not decide: {s}", .{@errorName(err)});
 }
 
+fn sessionHandoff(self: *Agent, arena: std.mem.Allocator, request: synth.SessionHandoff.Request) !synth.SessionHandoff.Preview {
+    const db = self.options.db;
+    const active = if (self.session) |session| std.mem.eql(u8, session.handle, request.handle) else false;
+    const lock = if (!active and request.action != .view) try db.lockSession(request.handle) else null;
+    defer if (lock) |held| held.release(self.io);
+    const id = try db.sessionByHandle(request.handle) orelse return error.UnknownSession;
+    if (request.action != .view) {
+        if (active and self.session.?.stack.loop.isBusy()) return error.Busy;
+        const previous = try handoffRevision(arena, try db.loadHandoff(arena, id));
+        if ((previous == null) != (request.expected == null) or
+            (previous != null and !std.mem.eql(u8, previous.?, request.expected.?))) return error.HandoffChanged;
+        switch (request.action) {
+            .view => unreachable,
+            .edit => try db.editHandoff(arena, id, try Database.Handoff.parseEditorText(arena, request.edited)),
+            .clear => try db.clearHandoff(id),
+        }
+    }
+
+    const root = try db.sessionCheckout(id, arena);
+    const project = try Project.atCheckout(arena, self.io, root);
+    const branch = if (project) |p| p.branch orelse (if (p.vcs == .git) "detached" else "not a Git checkout") else "checkout unavailable";
+    var buf: std.Io.Writer.Allocating = .init(arena);
+    const out = &buf.writer;
+    try out.print("Checkout: {s}\nBranch: {s}\n\n", .{ root, branch });
+    const draft = try db.loadHandoff(arena, id);
+    if (draft) |handoff| try (try db.handoffViewFor(arena, id, handoff)).print(out) else try out.writeAll("No saved handoff.\n");
+    return .{
+        .handle = request.handle,
+        .text = try @import("../core/ansi.zig").clean(arena, buf.written()),
+        .editable = try Database.Handoff.editorText(arena, if (draft) |handoff| handoff.notes else .{}),
+        .revision = try handoffRevision(arena, draft),
+    };
+}
+
+fn handoffRevision(arena: std.mem.Allocator, draft: ?Database.Handoff.Draft) !?[]const u8 {
+    const value = draft orelse return null;
+    const json = try std.json.Stringify.valueAlloc(arena, value, .{});
+    return try std.fmt.allocPrint(arena, "{x}", .{std.hash.Wyhash.hash(0, json)});
+}
+
 fn projectHistory(self: *Agent, arena: std.mem.Allocator, paginate: bool) !synth.ProjectHistory {
     const db = self.options.db;
     const rows = try db.recentCheckouts(arena, 30);
@@ -1083,6 +1128,9 @@ fn firstLine(text: []const u8) []const u8 {
 fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.UnknownSession => "no such session",
+        error.HandoffChanged => "the handoff changed; reopen it before editing or clearing",
+        error.HandoffTooLong => "the handoff fields must be at most 512 bytes each",
+        error.InvalidHandoffMarkdown => Database.Handoff.editor_heading_hint,
         error.CheckoutUnavailable => "the session's checkout is missing or unavailable",
         error.SessionCwdUnavailable => "the session's working directory is missing or unavailable",
         error.CheckoutChanged => "the session's working directory no longer belongs to its original checkout",

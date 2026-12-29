@@ -4,7 +4,9 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const Database = @import("../core/database.zig");
-const History = @import("../acp/synth.zig").ProjectHistory;
+const synth = @import("../acp/synth.zig");
+const History = synth.ProjectHistory;
+const Handoff = synth.SessionHandoff;
 const theme = @import("theme.zig");
 const w = @import("widgets.zig");
 
@@ -22,6 +24,13 @@ last_ticket: u64 = 0,
 selected: ?usize = null,
 scroll: usize = 0,
 visible: usize = max_rows,
+preview: ?Handoff.Preview = null,
+preview_arena: ?std.heap.ArenaAllocator = null,
+preview_open: bool = false,
+preview_ticket: ?u64 = null,
+preview_scroll: usize = 0,
+preview_max_scroll: usize = 0,
+confirm_clear: bool = false,
 
 const Row = union(enum) {
     repository: []const u8,
@@ -31,7 +40,7 @@ const Row = union(enum) {
 
     fn selectable(self: Row) bool {
         return switch (self) {
-            .session => |entry| entry.info.available,
+            .session => true,
             .older => true,
             else => false,
         };
@@ -56,6 +65,7 @@ pub fn deinit(self: *Picker) void {
 }
 
 pub fn close(self: *Picker) void {
+    self.closePreview();
     if (self.arena) |*arena| arena.deinit();
     self.rows.deinit(self.allocator);
     const last_ticket = self.last_ticket;
@@ -141,9 +151,59 @@ fn showRows(self: *Picker, arena: std.heap.ArenaAllocator, rows: std.ArrayList(R
 }
 
 pub fn selectedSession(self: *const Picker) ?History.Session {
+    const entry = self.focusedSession() orelse return null;
+    return if (entry.available) entry else null;
+}
+
+fn focusedSession(self: *const Picker) ?History.Session {
     const i = self.selected orelse return null;
     const row = self.rows.items[i];
-    return if (row == .session and row.selectable()) row.session.info else null;
+    return if (row == .session) row.session.info else null;
+}
+
+const HandoffLoad = struct { ticket: u64, request: Handoff.Request };
+
+fn requestHandoff(self: *Picker, request: Handoff.Request) HandoffLoad {
+    self.last_ticket += 1;
+    self.preview_ticket = self.last_ticket;
+    self.preview_open = true;
+    return .{ .ticket = self.last_ticket, .request = request };
+}
+
+pub fn beginPreview(self: *Picker) ?HandoffLoad {
+    const entry = self.focusedSession() orelse return null;
+    self.closePreview();
+    return self.requestHandoff(.{ .handle = entry.handle });
+}
+
+pub fn changePreview(self: *Picker, action: @FieldType(Handoff.Request, "action"), edited: []const u8) ?HandoffLoad {
+    if (self.preview_ticket != null) return null;
+    const current = self.preview orelse return null;
+    return self.requestHandoff(.{ .handle = current.handle, .action = action, .edited = edited, .expected = current.revision });
+}
+
+pub fn applyPreview(self: *Picker, ticket: u64, arena: std.heap.ArenaAllocator, preview: ?Handoff.Preview) void {
+    var owned = arena;
+    if (self.preview_ticket != ticket or preview == null) {
+        owned.deinit();
+        if (self.preview_ticket == ticket) self.preview_ticket = null;
+        return;
+    }
+    if (self.preview_arena) |*old| old.deinit();
+    self.preview_arena = owned;
+    self.preview = preview;
+    self.preview_ticket = null;
+}
+
+pub fn closePreview(self: *Picker) void {
+    if (self.preview_arena) |*arena| arena.deinit();
+    self.preview_arena = null;
+    self.preview = null;
+    self.preview_open = false;
+    self.preview_ticket = null;
+    self.preview_scroll = 0;
+    self.preview_max_scroll = 0;
+    self.confirm_clear = false;
 }
 
 fn selectedOlder(self: *const Picker) ?Older {
@@ -213,10 +273,12 @@ pub fn applyPage(self: *Picker, ticket: u64, reply: ?History.Page, current: []co
     self.clampScroll();
 }
 
-pub const Action = enum { none, cancel, choose, load_older };
+pub const Action = enum { none, cancel, choose, load_older, preview, edit_handoff, clear_handoff };
 
 pub fn handleKey(self: *Picker, key: vaxis.Key) Action {
+    if (self.preview_open) return self.previewKey(key);
     if (key.matches(vaxis.Key.escape, .{})) return .cancel;
+    if (key.matches('h', .{}) and self.focusedSession() != null) return .preview;
     if (key.matches(vaxis.Key.enter, .{})) {
         if (self.selectedOlder()) |older| return if (older.state == .loading) .none else .load_older;
         return if (self.selectedSession() != null) .choose else .none;
@@ -225,6 +287,28 @@ pub fn handleKey(self: *Picker, key: vaxis.Key) Action {
     if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) self.move(.down);
     if (key.matches(vaxis.Key.page_up, .{})) self.scrollPage(.up);
     if (key.matches(vaxis.Key.page_down, .{})) self.scrollPage(.down);
+    return .none;
+}
+
+fn previewKey(self: *Picker, key: vaxis.Key) Action {
+    if (key.matches(vaxis.Key.escape, .{})) {
+        self.closePreview();
+    } else if (key.matches('c', .{}) and self.preview_ticket == null and self.preview != null and self.preview.?.revision != null) {
+        if (self.confirm_clear) {
+            self.confirm_clear = false;
+            return .clear_handoff;
+        }
+        self.confirm_clear = true;
+        return .none;
+    } else if (key.matches('e', .{}) and self.preview_ticket == null and self.preview != null) {
+        self.confirm_clear = false;
+        return .edit_handoff;
+    } else if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+        self.preview_scroll -|= 1;
+    } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+        self.preview_scroll = @min(self.preview_scroll + 1, self.preview_max_scroll);
+    }
+    self.confirm_clear = false;
     return .none;
 }
 
@@ -276,6 +360,7 @@ pub const Drawn = struct {
 
 pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxfw.Size) !?Drawn {
     if (!self.open or size.width < 24 or size.height < 7) return null;
+    if (self.preview_open) return try self.drawPreview(ctx, parent, size);
     self.visible = @min(max_rows, size.height - 6);
     self.clampScroll();
     const rows = @min(self.rows.items.len, self.visible);
@@ -337,10 +422,47 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
     const hint: []const u8 = if (self.selectedOlder()) |older|
         if (older.state == .loading) "PgUp/Dn scroll   ↑↓ select" else "↑↓ select   enter load   PgUp/Dn scroll"
     else if (self.selectedSession() != null)
-        "↑↓ select   enter open   PgUp/Dn scroll"
+        "h handoff   enter open   ↑↓ select   PgUp/Dn scroll"
+    else if (self.focusedSession() != null)
+        "h handoff   ↑↓ select   PgUp/Dn scroll"
     else
         "PgUp/Dn scroll   ↑↓ select";
     _ = w.writeText(surface, pad, height - 2, clip(hint, width - 2 * pad), theme.on_card(theme.fg_dim).cell);
+    return .{ .surface = surface, .origin = .{ .row = (size.height - height) / 2, .col = (size.width - width) / 2 } };
+}
+
+fn drawPreview(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxfw.Size) !Drawn {
+    const height = @min(size.height - 2, 24);
+    const width = @min(box_width, size.width - 4);
+    const surface = try w.surfaceClamped(ctx.arena, parent, .{ .width = width, .height = height });
+    w.fill(surface, theme.card.cell);
+    const style = theme.on_card(theme.fg).cell;
+    const dim = theme.on_card(theme.fg_dim).cell;
+    _ = w.writeText(surface, pad, 1, "Session handoff", theme.on_card(theme.fg).bold().cell);
+    w.writeTextRight(surface, 1, pad, "esc", dim);
+    const text = if (self.preview) |p| p.text else if (self.preview_ticket != null) "Loading…" else "Could not load the handoff.";
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var wrapped: std.ArrayList([]const u8) = .empty;
+    while (lines.next()) |line| {
+        var left = line;
+        while (true) {
+            const part = clip(left, width - 2 * pad);
+            try wrapped.append(ctx.arena, part);
+            if (part.len == left.len or part.len == 0) break;
+            left = left[part.len..];
+        }
+    }
+    const visible = height - 4;
+    self.preview_max_scroll = wrapped.items.len -| visible;
+    self.preview_scroll = @min(self.preview_scroll, self.preview_max_scroll);
+    for (wrapped.items[self.preview_scroll..][0..@min(visible, wrapped.items.len - self.preview_scroll)], 2..) |line, row| {
+        _ = w.writeText(surface, pad, @intCast(row), line, style);
+    }
+    const hint = if (self.preview_ticket != null) "Working…" else if (self.confirm_clear) "Press c again to clear" else if (self.preview) |preview|
+        (if (preview.revision == null) "e edit   ↑↓ scroll" else "e edit   c clear   ↑↓ scroll")
+    else
+        "esc back";
+    _ = w.writeText(surface, pad, height - 2, clip(hint, width - 2 * pad), dim);
     return .{ .surface = surface, .origin = .{ .row = (size.height - height) / 2, .col = (size.width - width) / 2 } };
 }
 
@@ -378,8 +500,15 @@ test "group headings and missing checkouts cannot be opened" {
     try testing.expectEqualStrings("[missing] topic", picker.rows.items[3].checkout.label);
     try testing.expectEqualStrings("ses_main", picker.selectedSession().?.handle);
     _ = picker.handleKey(.{ .codepoint = vaxis.Key.down });
+    try testing.expect(picker.selectedSession() == null);
+    try testing.expectEqual(Action.none, picker.handleKey(.{ .codepoint = vaxis.Key.enter }));
+    try testing.expectEqual(Action.preview, picker.handleKey(.{ .codepoint = 'h' }));
+    try testing.expectEqualStrings("ses_topic", picker.beginPreview().?.request.handle);
+    try testing.expectEqual(Action.none, picker.handleKey(.{ .codepoint = vaxis.Key.escape }));
+    _ = picker.handleKey(.{ .codepoint = vaxis.Key.down });
     try testing.expectEqualStrings("ses_other", picker.selectedSession().?.handle);
     try testing.expectEqual(Action.choose, picker.handleKey(.{ .codepoint = vaxis.Key.enter }));
+    _ = picker.handleKey(.{ .codepoint = vaxis.Key.up });
     _ = picker.handleKey(.{ .codepoint = vaxis.Key.up });
     try testing.expectEqualStrings("ses_main", picker.selectedSession().?.handle);
 }
@@ -399,7 +528,7 @@ test "the cursor clamps and the window follows it" {
     try std.testing.expectEqual(@as(?usize, 14), picker.selected);
 }
 
-test "paging keeps unavailable history browsable without selecting it" {
+test "paging keeps unavailable history previewable but not resumable" {
     const testing = std.testing;
     var picker = init(testing.allocator);
     var rows: [24]Row = @splat(.{ .session = .{ .current = false, .info = .{
@@ -417,7 +546,10 @@ test "paging keeps unavailable history browsable without selecting it" {
     try testing.expectEqual(Action.none, picker.handleKey(.{ .codepoint = vaxis.Key.enter }));
     picker.move(.down);
     try testing.expect(picker.selectedSession() == null);
-    picker.move(.up);
+    try testing.expectEqualStrings("ses_missing", picker.focusedSession().?.handle);
+    try testing.expectEqual(Action.none, picker.handleKey(.{ .codepoint = vaxis.Key.enter }));
+    try testing.expectEqual(Action.preview, picker.handleKey(.{ .codepoint = 'h' }));
+    for (0..max_rows) |_| picker.move(.up);
     try testing.expectEqual(@as(?usize, 0), picker.selected);
     try testing.expectEqual(@as(usize, 0), picker.scroll);
 }
@@ -505,8 +637,13 @@ test "a missing checkout can load older rows, retry and ignore a reply from a pr
     try testing.expectEqual(@as(usize, 5), picker.rows.items.len);
     const row = picker.rows.items[3];
     try testing.expect(row.session.info.has_open_todos);
-    try testing.expect(!row.selectable());
+    try testing.expect(!row.session.info.available);
     try testing.expect(picker.selectedSession() == null);
+    const preview = picker.beginPreview().?;
+    try testing.expectEqualStrings("old", preview.request.handle);
+    picker.closePreview();
+    picker.applyPreview(preview.ticket, .init(testing.allocator), .{ .handle = "old", .text = "stale", .editable = "{}", .revision = null });
+    try testing.expect(picker.preview == null);
     picker.move(.down);
     const last = picker.beginPage().?;
     try testing.expectEqualStrings("old", last.request.before.public_id);

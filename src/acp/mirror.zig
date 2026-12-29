@@ -119,6 +119,7 @@ const Awaited = union(enum) {
     sessions: usize,
     projects: bool,
     project_page: u64,
+    handoff: u64,
     switch_session: bool,
     /// The query, owned, to say what was searched for.
     search: []const u8,
@@ -153,6 +154,7 @@ pub const Answer = union(enum) {
         ticket: u64,
         data: ?struct { arena: std.heap.ArenaAllocator, page: synth.ProjectHistory.Page },
     },
+    handoff: struct { ticket: u64, arena: std.heap.ArenaAllocator, preview: ?synth.SessionHandoff.Preview },
     session_switch: struct { switched: bool, startup: bool },
     search: struct { query: []u8, hits: []Database.Hit },
     /// A subagent's transcript, for the call `call` of message `seq` as the
@@ -184,6 +186,10 @@ pub const Answer = union(enum) {
             },
             .projects => |listing| {
                 var arena = listing.arena;
+                arena.deinit();
+            },
+            .handoff => |reply| {
+                var arena = reply.arena;
                 arena.deinit();
             },
             .project_page => |reply| if (reply.data) |data| {
@@ -603,6 +609,7 @@ pub fn poll(self: *Mirror) !Changes {
             var waited = self.waiting.valueIterator();
             while (waited.next()) |awaited| {
                 if (awaited.* == .project_page) try self.keepProjectPage(awaited.project_page, null);
+                if (awaited.* == .handoff) try self.keepHandoff(awaited.handoff, null);
             }
             if (self.socket_dir != null) {
                 try self.say("The agent running this session has stopped. Pick it up again with: synth --session {s}", .{self.status.handle});
@@ -909,6 +916,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
         .startup = awaited.switch_session,
     } });
     if (awaited == .project_page) return self.keepProjectPage(awaited.project_page, if (message.err == null) message.result else null);
+    if (awaited == .handoff) try self.keepHandoff(awaited.handoff, if (message.err == null) message.result else null);
     if (message.err) |err| {
         if (awaited == .projects) {
             if (err.code == rpc.code.method_not_found and !awaited.projects) return self.listSessions(50);
@@ -935,6 +943,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             .history => "loading older messages",
             .sessions, .projects => "listing the sessions",
             .project_page => unreachable,
+            .handoff => "Session handoff",
             .search => "searching",
             .models => "listing the models",
             .files => "listing the files",
@@ -1009,6 +1018,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
         },
         .projects => |startup| try self.keepProjects(result, startup),
         .project_page => unreachable,
+        .handoff => {},
         .search => |query| {
             const hits = try rpc.parse([]const synth.Hit, arena, result);
             try self.answers.ensureUnusedCapacity(self.allocator, 1);
@@ -1527,6 +1537,17 @@ fn keepProjects(self: *Mirror, result: ?std.json.Value, startup: bool) !void {
     self.answers.appendAssumeCapacity(.{ .projects = .{ .arena = kept, .history = history, .startup = startup } });
 }
 
+pub fn sessionHandoff(self: *Mirror, ticket: u64, request: synth.SessionHandoff.Request) !void {
+    try self.send(synth.method.session_handoff, request, .{ .handoff = ticket });
+}
+
+fn keepHandoff(self: *Mirror, ticket: u64, result: ?std.json.Value) !void {
+    var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    errdefer arena.deinit();
+    const preview = if (result != null) try rpc.parse(synth.SessionHandoff.Preview, arena.allocator(), result) else null;
+    try self.answers.append(self.allocator, .{ .handoff = .{ .ticket = ticket, .arena = arena, .preview = preview } });
+}
+
 pub fn loadProjectPage(self: *Mirror, ticket: u64, request: synth.ProjectHistory.PageRequest) !void {
     try self.send(synth.method.project_history_page, request, .{ .project_page = ticket });
 }
@@ -1945,12 +1966,32 @@ test "startup and in-session history page tied sessions in their stored checkout
         try testing.expect(tail.next == null);
         const oldest = tail.sessions[49];
         try testing.expect(oldest.has_open_todos);
+        try mirror.sessionHandoff(4, .{ .handle = oldest.handle });
+        const empty = try pollForAnswer(mirror);
+        defer empty.deinit(testing.allocator);
+        try testing.expect(empty.handoff.preview.?.revision == null);
+        try testing.expect(std.mem.indexOf(u8, empty.handoff.preview.?.text, topic) != null);
+        try testing.expectEqualStrings("## Goal\n\n## Changes\n\n## Blockers\n\n## Next action", empty.handoff.preview.?.editable);
+        try mirror.sessionHandoff(5, .{ .handle = oldest.handle, .action = .edit, .edited = "## Goal\n\n## Changes\n\n## Blockers\n\n## Next action\n\nFinish the notes" });
+        const edited = try pollForAnswer(mirror);
+        defer edited.deinit(testing.allocator);
+        const preview = edited.handoff.preview.?;
+        try testing.expect(std.mem.indexOf(u8, preview.text, "Finish the notes") != null);
+        try testing.expect(std.mem.indexOf(u8, preview.text, "Open todo: finish") != null);
+        try mirror.sessionHandoff(6, .{ .handle = oldest.handle, .action = .clear });
+        const stale = try pollForAnswer(mirror);
+        defer stale.deinit(testing.allocator);
+        try testing.expect(stale.handoff.preview == null);
         try mirror.switchTo(oldest.handle, oldest.cwd, false);
         const opened = try pollForAnswer(mirror);
         defer opened.deinit(testing.allocator);
         try testing.expect(opened.session_switch.switched);
         try testing.expectEqualStrings(oldest.handle, mirror.status.handle);
         try testing.expectEqualStrings(topic, mirror.status.cwd);
+        try mirror.sessionHandoff(7, .{ .handle = oldest.handle, .action = .clear, .expected = preview.revision });
+        const cleared = try pollForAnswer(mirror);
+        defer cleared.deinit(testing.allocator);
+        try testing.expect(cleared.handoff.preview.?.revision == null);
     }
 }
 
