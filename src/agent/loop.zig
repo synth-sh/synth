@@ -3592,7 +3592,7 @@ fn applyPostFeedback(self: *Loop, message_index: usize, index: usize, feedback: 
             if (call.result) |original| try db.appendBlob(message_id, @intCast(index), "hook_original_tool_result", original);
         }
     }
-    const replacement = if (std.mem.eql(u8, call.name, memory_tool.name) and Memory.savedId(call.result orelse "") != null)
+    const replacement = if (std.mem.eql(u8, call.name, memory_tool.name) and call.result != null)
         try std.fmt.allocPrint(self.allocator, "{s}\nHook feedback: {s}", .{ call.result.?, feedback })
     else
         try std.fmt.allocPrint(self.allocator, "Tool {s} executed. Hook feedback: {s}", .{ call.name, feedback });
@@ -5144,6 +5144,20 @@ test "memory recall prioritizes related notes within the rendered budget" {
     try testing.expect(std.mem.indexOf(u8, recall, "Use the frobnicator") != null);
     try testing.expect(std.mem.count(u8, recall, "\n- #") <= 4);
     try testing.expectEqual(@as(usize, 1), fixture.convo.messages.items.len);
+}
+
+test "post-tool feedback preserves a failed memory save's reason" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var loop = fixture.loop();
+    defer loop.deinit();
+    const reason = "Project memory not saved: InvalidMemorySource.";
+    var calls = [_]Conversation.ToolCall{.{ .id = "save", .name = memory_tool.name, .arguments = "{}", .status = .failed, .result = reason }};
+    _ = try fixture.convo.append(.{ .role = .assistant, .text = "", .tool_calls = &calls });
+    try loop.applyPostFeedback(0, 0, "Use a settled tool call.");
+    const call = fixture.convo.messages.items[0].tool_calls[0];
+    try testing.expectEqual(Conversation.ToolCall.Status.failed, call.status);
+    try testing.expectEqualStrings(reason ++ "\nHook feedback: Use a settled tool call.", call.result.?);
 }
 
 test "a settled command becomes visible project memory and follows a fresh session until forgotten" {

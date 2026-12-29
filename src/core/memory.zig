@@ -55,9 +55,7 @@ pub const Snapshot = struct {
     }
 
     pub fn stale(self: Snapshot, a: std.mem.Allocator, io: std.Io, root: []const u8, commit: ?[]const u8) bool {
-        if (self.commit) |before| {
-            if (!eql(before, commit orelse return true)) return true;
-        } else if (commit != null or self.paths.len == 0) return true;
+        if (self.paths.len == 0) return !eql(self.commit orelse return true, commit orelse return true);
         for (self.paths) |path| {
             const before = path.digest orelse return true;
             const after = fingerprint(a, io, root, path.name) orelse return true;

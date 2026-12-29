@@ -2278,9 +2278,21 @@ test "repository memory shares sourced notes across worktrees but not handoffs" 
     try testing.expectEqualStrings("Verified command (from packages/mcp): zig build test", notes[0].body);
     try testing.expectEqualStrings("ses_source", notes[0].session.?);
     try testing.expect(notes[0].snapshot.commit != null);
-    try testing.expect(!notes[0].snapshot.stale(a, io, linked, notes[0].snapshot.commit));
+    const new_commit = try std.process.run(a, io, .{
+        .argv = &.{ "git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "--allow-empty", "-qm", "unrelated commit" },
+        .cwd = .{ .path = linked },
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, new_commit.term);
+    const linked_head = Memory.Snapshot.head(a, io, linked).?;
+    try testing.expect(!std.mem.eql(u8, linked_head, notes[0].snapshot.commit.?));
+    try testing.expect(!notes[0].snapshot.stale(a, io, linked, linked_head));
+    const no_paths: Memory.Snapshot = .{ .commit = notes[0].snapshot.commit, .paths = &.{} };
+    try testing.expect(!no_paths.stale(a, io, main, notes[0].snapshot.commit));
+    try testing.expect(no_paths.stale(a, io, linked, linked_head));
     try tmp.dir.writeFile(io, .{ .sub_path = "linked/build.zig", .data = "dirty" });
-    try testing.expect(notes[0].snapshot.stale(a, io, linked, notes[0].snapshot.commit));
+    try testing.expect(notes[0].snapshot.stale(a, io, linked, linked_head));
+    try tmp.dir.deleteFile(io, "linked/build.zig");
+    try testing.expect(notes[0].snapshot.stale(a, io, linked, linked_head));
     try testing.expect(!notes[0].snapshot.stale(a, io, main, notes[0].snapshot.commit));
     try testing.expectEqual(@as(usize, 0), (try Memory.list(db.conn, a, p3, -1)).len);
     try testing.expect(!try Memory.forget(db.conn, p3, id));
