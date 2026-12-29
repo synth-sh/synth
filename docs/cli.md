@@ -25,6 +25,17 @@ synth remote new <host> [dir]  start one there, in your home by default
       --allow                  run only: allow ordinary approval prompts
 ```
 
+`/sessions` (Ctrl+S) shows recent repositories, their checkouts and branches,
+and saved sessions. Open todos are marked without hiding other sessions.
+Use ↑/↓ to select a resumable session and PgUp/PgDn to browse all rows.
+Enter resumes the selected session in its original checkout. Missing
+checkouts stay listed but cannot be resumed.
+
+When local startup would open a fresh session, Synth offers the same picker
+if there's saved history. Press Esc to start fresh. `--continue` tries the
+latest session in the launch checkout first; `--session <id>` opens that
+session directly.
+
 `synth run` drives one turn and prints each step. By default it declines
 operations that prompt for approval. `--allow` authorizes ordinary approval
 prompts. Calls that specifically require a human are refused in headless runs.

@@ -60,6 +60,7 @@ pub const method = struct {
     pub const subagent = "_synth/subagent";
     pub const page_history = "_synth/page_history";
     pub const search = "_synth/search";
+    pub const project_history = "_synth/project_history";
     /// The project's standing allowances. Answered with `[]Allowance`.
     pub const approvals = "_synth/approvals";
     /// Drop and add standing allowances. Answered with `[]Allowance`, as they
@@ -83,6 +84,31 @@ pub const method = struct {
     /// last client left this way ends; one whose last client was cut off
     /// runs on, to be attached to again.
     pub const leave = "_synth/leave";
+};
+
+pub const ProjectHistory = struct {
+    checkouts: []const Checkout,
+
+    pub const Availability = enum { present, missing, unavailable };
+
+    pub const Checkout = struct {
+        root: []const u8,
+        repository_id: ?i64 = null,
+        repository_name: []const u8,
+        branch: ?[]const u8 = null,
+        detached: bool = false,
+        availability: Availability,
+        sessions: []const Session,
+    };
+
+    pub const Session = struct {
+        handle: []const u8,
+        title: []const u8,
+        cwd: []const u8 = "",
+        live: bool = false,
+        has_open_todos: bool = false,
+        available: bool = true,
+    };
 };
 
 pub const ToolCall = struct {

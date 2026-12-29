@@ -75,6 +75,7 @@ switched: bool = false,
 changes: Changes = .{},
 /// The session open has anything in it.
 spoken: bool = false,
+started_fresh: bool = false,
 /// The session goes on after we leave.
 detached: bool = false,
 /// Requests sent and not yet answered, by id.
@@ -116,6 +117,8 @@ const Awaited = union(enum) {
     history,
     /// Stored sessions, at most this many of them.
     sessions: usize,
+    projects: bool,
+    switch_session: bool,
     /// The query, owned, to say what was searched for.
     search: []const u8,
     models,
@@ -144,6 +147,8 @@ pub const Answer = union(enum) {
     hooks: []u8,
     /// The project's stored sessions. Ids are the agent's, so zero here.
     sessions: []Database.SessionInfo,
+    projects: struct { arena: std.heap.ArenaAllocator, history: synth.ProjectHistory, startup: bool },
+    session_switch: struct { switched: bool, startup: bool },
     search: struct { query: []u8, hits: []Database.Hit },
     /// A subagent's transcript, for the call `call` of message `seq` as the
     /// TUI numbers it. Owned, numbered as the transcript is shown.
@@ -171,6 +176,10 @@ pub const Answer = union(enum) {
             .sessions => |sessions| {
                 for (sessions) |info| info.deinit(allocator);
                 allocator.free(sessions);
+            },
+            .projects => |listing| {
+                var arena = listing.arena;
+                arena.deinit();
             },
             .search => |found| {
                 for (found.hits) |hit| hit.deinit(allocator);
@@ -205,7 +214,7 @@ pub const Answer = union(enum) {
                 for (paths) |path| allocator.free(path);
                 allocator.free(paths);
             },
-            .detached => {},
+            .detached, .session_switch => {},
         }
     }
 };
@@ -277,19 +286,43 @@ pub fn open(
             break :blk try latestIn(connection, arena, cwd, failure);
         },
     };
-    const elsewhere = if (stored) |named| try self.reach(named.handle) else null;
-    if (elsewhere) |reached| {
-        connection.close();
-        self.connection = reached;
-    }
-    if (target != .latest or elsewhere != null) try self.connection.?.initialize(arena, failure);
-
-    const cwd = switch (target) {
-        .new, .latest => |dir| dir,
-        .load => |named| named.cwd,
+    var held = blk: {
+        if (stored) |named| {
+            const elsewhere = try self.reach(named.handle);
+            var adopted = false;
+            defer if (!adopted) {
+                if (elsewhere) |reached| reached.close();
+            };
+            const destination = elsewhere orelse connection;
+            if (target != .latest or elsewhere != null) try destination.initialize(arena, failure);
+            const id = try loadSession(destination, named);
+            var local_diagnostic: Connection.Diagnostic = .{};
+            const diagnostic = failure orelse &local_diagnostic;
+            const opened: ?std.DoublyLinkedList = awaitOpened(allocator, destination, id, diagnostic) catch |err| refused: {
+                if (err != error.Refused or target != .latest) return err;
+                const reason = if (diagnostic.message.len == 0) "the agent refused the resume" else diagnostic.message;
+                try self.say("Could not resume the latest session: {s}. Starting a fresh one.", .{reason});
+                diagnostic.message = "";
+                break :refused null;
+            };
+            if (opened) |messages| {
+                if (elsewhere) |reached| {
+                    self.connection = reached;
+                    connection.close();
+                }
+                adopted = true;
+                break :blk messages;
+            }
+        }
+        const cwd = switch (target) {
+            .new => |dir| dir,
+            .latest => |dir| dir,
+            .load => unreachable,
+        };
+        if (target == .new) try connection.initialize(arena, failure);
+        self.started_fresh = true;
+        break :blk try awaitOpened(allocator, connection, try newSession(connection, cwd), failure);
     };
-    const id = if (stored) |named| try loadSession(self.connection.?, named) else try newSession(self.connection.?, cwd);
-    var held = try awaitOpened(allocator, self.connection.?, id, failure);
     try self.applyAll(&held);
     self.reader = try std.Thread.spawn(.{}, readLoop, .{self});
     return self;
@@ -858,7 +891,16 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
     const awaited = (self.waiting.fetchRemove(number) orelse return).value;
     var keep_draft = false;
     defer if (!keep_draft) awaited.deinit(self.allocator);
+    if (awaited == .switch_session) try self.answers.append(self.allocator, .{ .session_switch = .{
+        .switched = message.err == null,
+        .startup = awaited.switch_session,
+    } });
     if (message.err) |err| {
+        if (awaited == .projects) {
+            if (err.code == rpc.code.method_not_found and !awaited.projects) return self.listSessions(50);
+            if (awaited.projects) try self.keepProjects(null, true);
+            if (err.code == rpc.code.method_not_found) return;
+        }
         if (awaited == .models) self.models_failed = true;
         if (awaited == .typed_model) {
             if (self.failed_draft) |draft| self.allocator.free(draft);
@@ -870,13 +912,14 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
         if (awaited == .prompt and self.status.outcome == .failed) return;
         const what = switch (awaited) {
             .command => |name| name,
+            .switch_session => "Switching session",
             .typed_model => "Switching model",
             .prompt => "Sending the prompt",
             .tool_result => "loading a tool result",
             .attachment => "loading an attachment",
             .thinking => "loading the reasoning",
             .history => "loading older messages",
-            .sessions => "listing the sessions",
+            .sessions, .projects => "listing the sessions",
             .search => "searching",
             .models => "listing the models",
             .files => "listing the files",
@@ -900,7 +943,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
         else => {},
     }
     switch (awaited) {
-        .command, .typed_model, .prompt => {},
+        .command, .typed_model, .prompt, .switch_session => {},
         .tool_result => |at| {
             const text = try rpc.parse([]const u8, arena, result);
             const msg = self.conversation.find(at.seq) orelse return;
@@ -949,6 +992,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             const kept = listed.sessions[0..@min(limit, listed.sessions.len)];
             self.answers.appendAssumeCapacity(.{ .sessions = try ownSessions(self.allocator, kept) });
         },
+        .projects => |startup| try self.keepProjects(result, startup),
         .search => |query| {
             const hits = try rpc.parse([]const synth.Hit, arena, result);
             try self.answers.ensureUnusedCapacity(self.allocator, 1);
@@ -1432,8 +1476,9 @@ pub fn loadThinking(self: *Mirror, msg: *Conversation.Message) !void {
 
 /// Open a stored session instead. Its snapshot replaces the transcript on a
 /// later poll, and this one ends.
-pub fn switchTo(self: *Mirror, handle: []const u8) !void {
-    try self.send(protocol.method.session_load, protocol.LoadSession{ .sessionId = handle, .cwd = self.status.root }, .{ .command = "Switching session" });
+pub fn switchTo(self: *Mirror, handle: []const u8, cwd: []const u8, startup: bool) !void {
+    const request: protocol.LoadSession = .{ .sessionId = handle, .cwd = if (cwd.len == 0) self.status.root else cwd };
+    try self.send(protocol.method.session_load, request, .{ .switch_session = startup });
 }
 
 /// Start a session in this one's directory instead. Its snapshot replaces
@@ -1451,6 +1496,19 @@ pub fn detach(self: *Mirror) !void {
 /// Ask for the project's stored sessions. They land on a later poll.
 pub fn listSessions(self: *Mirror, limit: usize) !void {
     try self.send(protocol.method.session_list, protocol.ListSessions{ .cwd = self.status.root }, .{ .sessions = limit });
+}
+
+pub fn listProjects(self: *Mirror, startup: bool) !void {
+    if (self.isWaitingFor(.{ .projects = false }) or self.isWaitingFor(.{ .projects = true })) return;
+    try self.send(synth.method.project_history, protocol.SessionId{ .sessionId = self.status.handle }, .{ .projects = startup });
+}
+
+fn keepProjects(self: *Mirror, result: ?std.json.Value, startup: bool) !void {
+    try self.answers.ensureUnusedCapacity(self.allocator, 1);
+    var kept: std.heap.ArenaAllocator = .init(self.allocator);
+    errdefer kept.deinit();
+    const history: synth.ProjectHistory = if (result) |value| try rpc.parse(synth.ProjectHistory, kept.allocator(), value) else .{ .checkouts = &.{} };
+    self.answers.appendAssumeCapacity(.{ .projects = .{ .arena = kept, .history = history, .startup = startup } });
 }
 
 /// Search the project's transcripts. The hits land on a later poll.
@@ -1727,6 +1785,36 @@ fn expectAllowances(mirror: *Mirror, wanted: []const []const u8) !void {
     for (wanted, allowances) |pattern, allowance| try testing.expectEqualStrings(pattern, allowance.pattern);
 }
 
+test "continuing falls back to a fresh session when stored history cannot resume" {
+    const fixture = try Agent.Fixture.create();
+    const connection = try Connection.overSocket(testing.allocator, testing.io, try fixture.socket());
+    defer fixture.destroy();
+    const arena = fixture.arena.allocator();
+    const gone = try std.fs.path.join(arena, &.{ fixture.project, "gone" });
+    const project = try fixture.db.resolveProject(fixture.project, "project");
+    const saved = try fixture.db.createSessionAs(project, gone, "fixture", "ses_gone");
+    _ = try fixture.db.appendMessage(saved, 1, "user", "saved", null, 0, null);
+
+    var convo: Conversation = .init(testing.allocator);
+    defer convo.deinit();
+    const mirror = try open(testing.allocator, testing.io, connection, &convo, Connection.here, null, .{ .latest = fixture.project }, null);
+    defer mirror.close();
+    try testing.expect(mirror.started_fresh);
+    try testing.expect(!std.mem.eql(u8, "ses_gone", mirror.status.handle));
+    const notice = mirror.takeNotice() orelse return error.MissingResumeNotice;
+    defer testing.allocator.free(notice);
+    try testing.expectEqualStrings("Could not resume the latest session: the session's working directory is missing or unavailable. Starting a fresh one.", notice);
+
+    try mirror.listProjects(true);
+    const listing = try pollForAnswer(mirror);
+    defer listing.deinit(testing.allocator);
+    try testing.expect(listing.projects.startup);
+    const sessions = listing.projects.history.checkouts[0].sessions;
+    try testing.expectEqual(@as(usize, 1), sessions.len);
+    try testing.expectEqualStrings("ses_gone", sessions[0].handle);
+    try testing.expect(!sessions[0].available);
+}
+
 test "allowances changed here, or in another process on the project, hold from the next call" {
     const fixture = try Agent.Fixture.create();
     defer fixture.destroy();
@@ -1751,7 +1839,7 @@ test "allowances changed here, or in another process on the project, hold from t
     try mirror.decide(.deny);
     try pollUntil(mirror, finishedTwo);
 
-    const project = try fixture.db.resolveProject(fixture.project, "git", "project");
+    const project = try fixture.db.resolveProject(fixture.project, "project");
     try fixture.db.addApproval(project, "bash", "git stash *");
     try mirror.submit("run: git stash list", .{});
     try pollUntil(mirror, finishedThree);
@@ -1894,7 +1982,7 @@ test "a mirror starts afresh, finds its old session, and goes back to it" {
     try testing.expectEqualStrings("make a note", found.search.query);
     try testing.expectEqualStrings(first, found.search.hits[0].public_id);
 
-    try mirror.switchTo(first);
+    try mirror.switchTo(first, fixture.project, false);
     try pollUntilOn(mirror, first, true);
     try testing.expectEqual(held, convo.messages.items.len);
 }
@@ -2080,7 +2168,7 @@ test "a mirror loads the transcript a subagent call left" {
     const session = (try db.sessionByHandle(mirror.status.handle)).?;
     const message = (try db.messageId(session, @intCast(agentSeq(asking.seq)))).?;
     const call = (try db.toolCallId(message, 0)).?;
-    const project = try db.resolveProject(fixture.project, "git", "project");
+    const project = try db.resolveProject(fixture.project, "project");
     const child = try db.createSubagentSession(project, fixture.project, "scripted", session, call);
     _ = try db.appendMessage(child, 0, "user", "look around", null, 0, null);
     _ = try db.appendMessage(child, 1, "assistant", "found it", null, 0, null);

@@ -63,7 +63,7 @@ const Context = struct {
             .auth = auth,
             .project = project,
             .db = db,
-            .project_id = try db.resolveProject(project.root, "git", project.name()),
+            .project_id = try db.resolveProject(project.root, project.name()),
         };
     }
 

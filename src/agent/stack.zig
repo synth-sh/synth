@@ -66,6 +66,7 @@ pub const Options = struct {
     provider_id: []const u8 = "",
     /// Where the session runs; the project is whatever repository holds it.
     cwd: []const u8,
+    expected_project_root: ?[]const u8 = null,
     home: ?[]const u8 = null,
     db: ?*Database = null,
     mcp_auth: ?*mcp.Auth = null,
@@ -90,8 +91,17 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io, options: Options) !*Stac
     errdefer self.arena.deinit();
     self.hook_revisions = .empty;
 
-    self.project = try Project.detect(allocator, io, options.cwd);
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = if (options.expected_project_root != null) blk: {
+        const dir = try std.Io.Dir.cwd().openDir(io, options.cwd, .{});
+        defer dir.close(io);
+        break :blk cwd_buffer[0..try dir.realPath(io, &cwd_buffer)];
+    } else options.cwd;
+    self.project = try Project.detect(allocator, io, cwd);
     errdefer self.project.deinit(allocator);
+    if (options.expected_project_root) |root| {
+        if (!std.mem.eql(u8, root, self.project.root)) return error.CheckoutChanged;
+    }
 
     self.skills = try skill.load(allocator, io, self.project.root, config.skill_paths, options.home);
     errdefer self.skills.deinit();

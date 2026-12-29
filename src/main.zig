@@ -96,7 +96,7 @@ fn runTui(init: std.process.Init, options: cli.Command.Tui) !?tui_drive.Left {
     else
         .{ .new = root };
     const connection = try Connection.spawn(init.gpa, io, root);
-    const left = try tui_drive.drive(init, connection, Connection.here, target, .{ .model = options.model }) orelse return null;
+    const left = try tui_drive.drive(init, connection, Connection.here, target, .{ .model = options.model, .offer_projects = true }) orelse return null;
     return if (left.spoken or left.detached) left else null;
 }
 
