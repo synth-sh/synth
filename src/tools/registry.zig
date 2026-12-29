@@ -6,6 +6,7 @@ const ansi = @import("../core/ansi.zig");
 const ask = @import("ask.zig");
 const filesystem = @import("filesystem.zig");
 const handoff = @import("handoff.zig");
+const memory = @import("memory.zig");
 const shell = @import("shell.zig");
 const task = @import("task.zig");
 const todo = @import("todo.zig");
@@ -33,6 +34,7 @@ pub fn init(allocator: std.mem.Allocator) !Registry {
     for (ask.all) |t| try self.register(t);
     for (todo.all) |t| try self.register(t);
     try self.register(handoff.definition);
+    try self.register(memory.definition);
     for (web.all) |t| try self.register(t);
 
     return self;
@@ -181,7 +183,11 @@ test "schema is valid JSON the model can be shown" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
     defer parsed.deinit();
 
-    try std.testing.expectEqual(@as(usize, 13), parsed.value.array.items.len);
+    try std.testing.expectEqual(@as(usize, 14), parsed.value.array.items.len);
+    for (parsed.value.array.items) |entry| {
+        const definition = entry.object.get("function").?.object;
+        if (std.mem.eql(u8, definition.get("name").?.string, memory.name)) break;
+    } else return error.MissingProjectMemoryTool;
 }
 
 test "unknown tools and bad arguments come back as errors, not failures" {

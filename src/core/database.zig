@@ -12,6 +12,7 @@ const Todo = @import("todo.zig");
 const Config = @import("config.zig");
 const Project = @import("project.zig");
 const migrations = @import("migrations.zig");
+pub const Memory = @import("memory.zig");
 const SessionLock = @import("session_lock.zig");
 
 const Database = @This();
@@ -2223,6 +2224,71 @@ test "an older database is brought forward, keeping what it held" {
     const after = try db.sessionAgent(session_id, testing.allocator);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings("review", after);
+}
+
+test "repository memory shares sourced notes across worktrees but not handoffs" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const main = try std.fs.path.join(a, &.{ root, "repo" });
+    const linked = try std.fs.path.join(a, &.{ root, "linked" });
+    const other = try std.fs.path.join(a, &.{ root, "other" });
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/build.zig", .data = "source" });
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q" },
+        &.{ "git", "add", "build.zig" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-qm", "test" },
+        &.{ "git", "worktree", "add", "-qd", linked },
+    }) |argv| {
+        const result = try std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = main } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
+
+    var db = try init(a, io, ":memory:");
+    defer db.deinit();
+    const p1 = try db.resolveProject(main, "main");
+    const p2 = try db.resolveProject(linked, "linked");
+    const p3 = try db.resolveProject(other, "other");
+    const source = try db.createSessionAs(p1, main, "model", "ses_source");
+    const fresh = try db.createSessionAs(p2, linked, "model", "ses_fresh");
+    try db.saveHandoff(a, source, .{ .notes = .{ .goal = "Unfinished work" } });
+    try testing.expectEqual(@as(?Handoff.Draft, null), try db.loadHandoff(a, fresh));
+    const message = try db.appendMessage(source, 1, "assistant", "", null, 0, null);
+    _ = try db.appendToolCall(message, 0, "reused", "bash", "{\"command\":\"zig build test\"}", "failed", "failed", 6, null);
+    _ = try db.appendToolCall(message, 1, "reused", "bash", "{\"command\":\"zig build test\"}", "ok", "passed", 6, null);
+    _ = try db.appendToolCall(message, 2, "running", "bash", "{\"command\":\"zig build\"}", "running", null, 0, null);
+    var proposal: Memory.Proposal = .{ .kind = .command, .message = 1, .call = 0, .paths = &.{"build.zig"} };
+    try testing.expectError(error.InvalidMemorySource, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
+    proposal.call = 2;
+    try testing.expectError(error.InvalidMemorySource, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
+    proposal.call = 1;
+    try testing.expectError(error.InvalidMemorySource, Memory.add(db.conn, a, io, fresh, .{ .root = linked }, proposal));
+    const id = try Memory.add(db.conn, a, io, source, .{ .root = main, .command_dir = "packages/mcp" }, proposal);
+    try testing.expectError(error.MemoryContainsSecret, Memory.add(db.conn, a, io, source, .{ .root = main }, .{ .kind = .manual, .message = 0, .text = "API_KEY=supersecretvalue" }));
+    const notes = try Memory.list(db.conn, a, p2, -1);
+    try testing.expectEqual(@as(usize, 1), notes.len);
+    try testing.expectEqual(id, notes[0].id);
+    try testing.expectEqualStrings("Verified command (from packages/mcp): zig build test", notes[0].body);
+    try testing.expectEqualStrings("ses_source", notes[0].session.?);
+    try testing.expect(notes[0].snapshot.commit != null);
+    try testing.expect(!notes[0].snapshot.stale(a, io, linked, notes[0].snapshot.commit));
+    try tmp.dir.writeFile(io, .{ .sub_path = "linked/build.zig", .data = "dirty" });
+    try testing.expect(notes[0].snapshot.stale(a, io, linked, notes[0].snapshot.commit));
+    try testing.expect(!notes[0].snapshot.stale(a, io, main, notes[0].snapshot.commit));
+    try testing.expectEqual(@as(usize, 0), (try Memory.list(db.conn, a, p3, -1)).len);
+    try testing.expect(!try Memory.forget(db.conn, p3, id));
+    try db.deleteSession(source);
+    const retained = (try Memory.list(db.conn, a, p2, -1))[0];
+    try testing.expect(retained.session == null and retained.message == null and retained.call == null);
+    try testing.expect(try Memory.forget(db.conn, p2, id));
+    try testing.expectEqual(@as(usize, 0), (try Memory.list(db.conn, a, p1, -1)).len);
 }
 
 test "upgrade groups legacy worktrees without moving sessions or approvals" {
