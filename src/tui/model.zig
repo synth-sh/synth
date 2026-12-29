@@ -497,6 +497,12 @@ pub fn viewKey(self: *const Model, seq: u64) u64 {
     return self.viewTag() | seq;
 }
 
+pub fn undoMemoryFromCard(ptr: *anyopaque, ctx: *vxfw.EventContext, id: i64) !void {
+    const self: *Model = @ptrCast(@alignCast(ptr));
+    try self.mirror.projectMemory(.forget, id, "");
+    try self.scheduleTick(ctx);
+}
+
 /// A card was clicked. Errors are swallowed: a transcript that will not load is
 /// a card that does nothing, which is what it did before it could be opened.
 pub fn openFromCard(ptr: *anyopaque, key: u64, seq: u64, index: usize, name: []const u8) void {

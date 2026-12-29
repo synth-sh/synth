@@ -100,6 +100,19 @@ that changed files, shows what going back to before one would put back, flags
 anything changed since by other means, and restores it. Files changed through
 the shell are not tracked, and the transcript stays as it was.
 
+### Project memory
+
+In Build mode, synth can save durable repository facts, such as a verified
+build or test command. The conversation shows each save with **Undo**. Use
+`/memory` to list notes and their sources, `/memory edit <id> <note>` to edit a
+note, and `/memory forget <id>` to remove it. `/remember <note>` adds one by
+hand. `/memory undo <id>` also works without a mouse.
+
+Linked worktrees share notes, not session handoffs. New sessions receive a
+small selection of notes automatically. If a note's source files changed or
+can't be checked, synth marks it **possibly stale**. Notes are context, not
+instructions: the current checkout and `AGENTS.md` take precedence.
+
 ## Hooks and workspace
 
 `/hooks review` shows configured hooks. Use `/hooks trust <id>` to approve a

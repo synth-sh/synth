@@ -64,6 +64,8 @@ pub const commands: []const Command = &.{
     .{ .name = "mcp", .description = "turn MCP servers on and off" },
     .{ .name = "approvals", .description = "who decides calls: ask you, auto (a model judges), or all", .argument = .{ .optional = "ask|auto|all" } },
     .{ .name = "rewind", .description = "put back files as they were before an earlier prompt" },
+    .{ .name = "memory", .description = "list, edit, or forget project notes", .argument = .{ .optional = "edit|forget|undo id [note]" } },
+    .{ .name = "remember", .description = "save a project note", .argument = .{ .required = "note" } },
     .{ .name = "permissions", .description = "see, edit and remove what is always allowed here" },
     .{ .name = SlashCommand.cd, .description = "change the session working directory", .argument = .{ .optional = "path" } },
     .{ .name = SlashCommand.add_dir, .description = "add a permitted directory to this session", .argument = .{ .required = "path" } },

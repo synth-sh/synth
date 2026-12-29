@@ -14,6 +14,8 @@ const Model = @import("model.zig");
 const skill = @import("../core/skill.zig");
 const ThoughtView = @import("thought_view.zig");
 const ToolCard = @import("tool_card.zig");
+const Memory = @import("../core/memory.zig");
+const memory_tool = @import("../tools/memory.zig");
 
 pub fn diffStart(self: *Model, key: u64, call: *Conversation.ToolCall) usize {
     if (self.diff_starts.get(key)) |line| return line;
@@ -149,6 +151,11 @@ pub fn toolCard(
         .{ .userdata = self, .key = key, .seq = msg.seq, .index = call_index, .call = Model.openFromCard }
     else
         null;
+
+    card.undo = null;
+    if (!self.inSubagent() and call.status == .ok and std.mem.eql(u8, call.name, memory_tool.name)) {
+        if (Memory.savedId(call.result orelse "")) |id| card.undo = .{ .userdata = self, .id = id, .call = Model.undoMemoryFromCard };
+    }
 
     if (card.expanded and call.result_bytes > Conversation.preview_bytes) {
         if (call.result) |r| {

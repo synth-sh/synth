@@ -128,6 +128,7 @@ const Awaited = union(enum) {
     providers,
     approvals,
     hooks,
+    memory,
     checkpoints,
     /// A rewind from the agent's `seq`, done or only asked about.
     rewind: struct { seq: u64, apply: bool },
@@ -147,6 +148,7 @@ const Awaited = union(enum) {
 /// What a request the TUI made came back with, for it to show.
 pub const Answer = union(enum) {
     hooks: []u8,
+    memory: []u8,
     /// The project's stored sessions. Ids are the agent's, so zero here.
     sessions: []Database.SessionInfo,
     projects: struct { arena: std.heap.ArenaAllocator, history: synth.ProjectHistory, startup: bool },
@@ -179,7 +181,7 @@ pub const Answer = union(enum) {
 
     pub fn deinit(self: Answer, allocator: std.mem.Allocator) void {
         switch (self) {
-            .hooks => |text| allocator.free(text),
+            .hooks, .memory => |text| allocator.free(text),
             .sessions => |sessions| {
                 for (sessions) |info| info.deinit(allocator);
                 allocator.free(sessions);
@@ -950,6 +952,7 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             .providers => "listing the providers",
             .approvals => "changing the allowances",
             .hooks => "inspecting hooks",
+            .memory => "Managing project memory",
             .checkpoints => "listing the checkpoints",
             .rewind => "putting the files back",
             .subagent => "loading the subagent's transcript",
@@ -1052,6 +1055,11 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             const text = try rpc.parse([]const u8, arena, result);
             try self.answers.ensureUnusedCapacity(self.allocator, 1);
             self.answers.appendAssumeCapacity(.{ .hooks = try self.allocator.dupe(u8, text) });
+        },
+        .memory => {
+            const text = try rpc.parse([]const u8, arena, result);
+            try self.answers.ensureUnusedCapacity(self.allocator, 1);
+            self.answers.appendAssumeCapacity(.{ .memory = try self.allocator.dupe(u8, text) });
         },
         .approvals => {
             try self.answers.ensureUnusedCapacity(self.allocator, 1);
@@ -1421,6 +1429,10 @@ pub fn listCheckpoints(self: *Mirror) !void {
 
 /// Put back every file the turns from the agent's `seq` on changed, or with
 /// `confirmed` false, ask what that would do. The answer lands on a later poll.
+pub fn projectMemory(self: *Mirror, action: @FieldType(synth.ProjectMemory, "action"), id: ?i64, text: []const u8) !void {
+    try self.send(synth.method.project_memory, synth.ProjectMemory{ .sessionId = self.status.handle, .action = action, .id = id, .text = text }, .memory);
+}
+
 pub fn rewind(self: *Mirror, seq: u64, confirmed: bool) !void {
     try self.send(synth.method.rewind, synth.Rewind{ .sessionId = self.status.handle, .seq = seq, .apply = confirmed }, .{ .rewind = .{ .seq = seq, .apply = confirmed } });
 }
@@ -2027,6 +2039,44 @@ test "allowances changed here, or in another process on the project, hold from t
     try mirror.setApprovals(&.{}, &.{.{ .tool = "nonsense", .pattern = "x" }});
     try mirror.listApprovals();
     try expectAllowances(mirror, &.{ "git log *", "git stash *" });
+}
+
+test "project memory commands add, list, edit and undo without prompting a model" {
+    const fixture = try Agent.Fixture.create();
+    defer fixture.destroy();
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "project/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    var convo: Conversation = .init(testing.allocator);
+    defer convo.deinit();
+    const mirror = try openFresh(fixture, &convo);
+    defer mirror.close();
+
+    try mirror.projectMemory(.add, null, "Run the formatter before checks.");
+    const added = try pollForAnswer(mirror);
+    defer added.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, added.memory, "/memory undo 1") != null);
+    try mirror.projectMemory(.list, null, "");
+    const listed = try pollForAnswer(mirror);
+    defer listed.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, listed.memory, "Run the formatter before checks.") != null);
+    try testing.expect(std.mem.indexOf(u8, listed.memory, "manual; session") != null);
+    try mirror.projectMemory(.edit, 1, "Use zig fmt on changed files.");
+    const edited = try pollForAnswer(mirror);
+    defer edited.deinit(testing.allocator);
+    try testing.expectEqualStrings("Updated project memory #1.", edited.memory);
+    try mirror.projectMemory(.list, null, "");
+    const changed = try pollForAnswer(mirror);
+    defer changed.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, changed.memory, "Use zig fmt on changed files.") != null);
+    try testing.expect(std.mem.indexOf(u8, changed.memory, "Run the formatter before checks.") == null);
+    try mirror.projectMemory(.forget, 1, "");
+    const undone = try pollForAnswer(mirror);
+    defer undone.deinit(testing.allocator);
+    try testing.expectEqualStrings("Forgot project memory #1.", undone.memory);
+    try mirror.projectMemory(.list, null, "");
+    const empty = try pollForAnswer(mirror);
+    defer empty.deinit(testing.allocator);
+    try testing.expect(std.mem.startsWith(u8, empty.memory, "No project memories."));
+    try testing.expectEqual(@as(usize, 0), convo.messages.items.len);
 }
 
 test "a turn's file changes are listed and put back from here" {

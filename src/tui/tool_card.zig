@@ -59,6 +59,9 @@ retirement: Retirement.Node = .{},
 /// Set when this call left a subagent transcript, so the card opens it rather
 /// than unfolding in place.
 open: ?Open = null,
+undo: ?Undo = null,
+undo_col: ?u16 = null,
+undo_pressed: bool = false,
 /// Set during the draw: a diff card is expandable even before it has a result,
 /// since what is worth expanding is the change, not the output.
 capped: bool = false,
@@ -76,6 +79,14 @@ pub const Open = struct {
     /// found: it is not in the database yet to be looked up by key.
     index: usize,
     call: *const fn (*anyopaque, u64, u64, usize, []const u8) void,
+};
+
+const undo_label = "[Undo]";
+
+pub const Undo = struct {
+    userdata: *anyopaque,
+    id: i64,
+    call: *const fn (*anyopaque, *vxfw.EventContext, i64) anyerror!void,
 };
 
 pub fn widget(self: *ToolCard) vxfw.Widget {
@@ -96,7 +107,18 @@ fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.
                 .left => {},
                 else => return ctx.consumeEvent(),
             }
+            const on_undo = if (self.undo_col) |col| mouse.row == 0 and mouse.col >= col and mouse.col < col + undo_label.len else false;
+            if (mouse.type == .press) {
+                self.undo_pressed = on_undo;
+                if (on_undo) ctx.consumeEvent();
+                return;
+            }
             if (mouse.type != .release) return;
+            if (self.undo_pressed) {
+                self.undo_pressed = false;
+                if (on_undo) if (self.undo) |undo| try undo.call(undo.userdata, ctx, undo.id);
+                return ctx.consumeAndRedraw();
+            }
             if (self.open) |open| {
                 open.call(open.userdata, open.key, open.seq, open.index, self.name);
                 return ctx.consumeAndRedraw();
@@ -113,6 +135,7 @@ fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.
         },
         .mouse_leave => {
             self.has_mouse = false;
+            self.undo_pressed = false;
             try ctx.setMouseShape(.default);
             ctx.redraw = true;
         },
@@ -126,6 +149,7 @@ fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Er
 }
 
 pub fn draw(self: *ToolCard, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    self.undo_col = null;
     const width = ctx.max.width orelse 0;
     if (width <= text_col + 2) return .empty(self.widget());
 
@@ -146,7 +170,11 @@ pub fn draw(self: *ToolCard, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     });
     w.fill(surface, theme.base.cell);
     drawRule(surface, height);
-    self.drawHeader(ctx.arena, surface, width, try summarize(ctx.arena, self.name, self.arguments));
+    const target = if (self.undo) |undo|
+        try std.fmt.allocPrint(ctx.arena, "Saved note #{d}", .{undo.id})
+    else
+        try summarize(ctx.arena, self.name, self.arguments);
+    self.drawHeader(ctx.arena, surface, width, target);
 
     if (body.len == 0) return surface;
 
@@ -207,12 +235,20 @@ fn drawHeader(self: *ToolCard, arena: std.mem.Allocator, surface: vxfw.Surface, 
 
     if (trailing.len == 0) return;
     const at = width -| (1 + @as(u16, @intCast(w.textWidth(trailing))));
-    if (at > col) _ = w.writeText(surface, at, 0, trailing, style.withFg(theme.fg_dim).cell);
+    if (at > col) {
+        if (self.undo != null) {
+            self.undo_col = at;
+            _ = w.writeText(surface, at, 0, trailing, style.bold().cell);
+        } else {
+            _ = w.writeText(surface, at, 0, trailing, style.withFg(theme.fg_dim).cell);
+        }
+    }
 }
 
 /// What sits at the far right of the header: how long the call took once it is
 /// over, what it is doing while it is not, and the hint under the pointer.
 fn trailingText(self: *const ToolCard, arena: std.mem.Allocator) []const u8 {
+    if (self.undo != null) return undo_label;
     if (self.has_mouse) {
         if (self.open != null) return w.decoration("click to open transcript");
         if (self.result != null or self.capped) {
@@ -845,6 +881,38 @@ test "a finished call reports how long it took, in place of what it was doing" {
     card.status = .rejected;
     const refused = try rowText(arena, try card.draw(drawContext(arena, width)), 0);
     try testing.expect(std.mem.endsWith(u8, refused, "read"));
+}
+
+test "a project memory card only undoes with a click on its undo action" {
+    const testing = std.testing;
+    const Action = struct {
+        fn undo(ptr: *anyopaque, _: *vxfw.EventContext, id: i64) !void {
+            const result: *i64 = @ptrCast(@alignCast(ptr));
+            result.* = id;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var result: i64 = 0;
+    var card: ToolCard = .{
+        .name = "save_project_memory",
+        .result = "Saved project memory #42",
+        .status = .ok,
+        .undo = .{ .userdata = &result, .id = 42, .call = Action.undo },
+    };
+    const row = try rowText(a, try card.draw(drawContext(a, 80)), 0);
+    try testing.expect(std.mem.indexOf(u8, row, undo_label) != null);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    var mouse: vaxis.Mouse = .{ .col = @intCast(card.undo_col.?), .row = 0, .button = .left, .mods = .{}, .type = .release };
+    try typeErasedEventHandler(&card, &ctx, .{ .mouse = mouse });
+    try testing.expectEqual(@as(i64, 0), result);
+    mouse.type = .press;
+    try typeErasedEventHandler(&card, &ctx, .{ .mouse = mouse });
+    mouse.type = .release;
+    try typeErasedEventHandler(&card, &ctx, .{ .mouse = mouse });
+    try testing.expectEqual(@as(i64, 42), result);
 }
 
 test "a card toggles when the click lets go, so a drag that starts on it changes nothing" {

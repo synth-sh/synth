@@ -380,6 +380,42 @@ fn perform(self: *Agent, connection: *Connection, id: ?rpc.Id, method: []const u
     return error.MethodNotFound;
 }
 
+fn projectMemory(loop: *Loop, a: std.mem.Allocator, request: synth.ProjectMemory) ![]const u8 {
+    const db = loop.db orelse return error.NoDatabase;
+    const project = loop.project_id orelse return error.NoRepository;
+    const Memory = Database.Memory;
+    if (!try Memory.available(db.conn, project)) return error.NoRepository;
+    switch (request.action) {
+        .add => {
+            const id = try loop.rememberProject(a, request.text);
+            return std.fmt.allocPrint(a, "Saved project memory #{d}. Undo: `/memory undo {d}`", .{ id, id });
+        },
+        .edit, .forget => {
+            const id = request.id orelse return error.InvalidParams;
+            const changed = if (request.action == .edit)
+                try loop.editProjectMemory(a, id, request.text)
+            else
+                try Memory.forget(db.conn, project, id);
+            if (!changed) return std.fmt.allocPrint(a, "No project memory #{d}.", .{id});
+            return std.fmt.allocPrint(a, "{s} project memory #{d}.", .{ if (request.action == .edit) "Updated" else "Forgot", id });
+        },
+        .list => {
+            const notes = try Memory.list(db.conn, a, project, -1);
+            if (notes.len == 0) return "No project memories. Add one with `/remember <note>`.";
+            var out: std.Io.Writer.Allocating = .init(a);
+            try out.writer.writeAll("**Project memory** — `/memory edit <id> <note>` or `/memory forget <id>`\n\n");
+            const head = Memory.Snapshot.head(a, loop.io, loop.project_root);
+            for (notes) |note| {
+                try out.writer.print("- **#{d}** {s} ({s}; ", .{ note.id, note.body, @tagName(note.kind) });
+                try note.formatSource(&out.writer);
+                if (note.snapshot.stale(a, loop.io, loop.project_root, head)) try out.writer.writeAll("; possibly stale");
+                try out.writer.writeAll(")\n");
+            }
+            return out.written();
+        },
+    }
+}
+
 /// A request from synth's extension. Each names the session it is for.
 fn performSynth(self: *Agent, connection: *Connection, id: rpc.Id, method: []const u8, params: ?std.json.Value, arena: std.mem.Allocator) !void {
     const eql = std.mem.eql;
@@ -387,7 +423,10 @@ fn performSynth(self: *Agent, connection: *Connection, id: rpc.Id, method: []con
     const session = try self.sessionFor((try rpc.parse(protocol.SessionId, arena, params)).sessionId);
     const loop = &session.stack.loop;
 
-    if (eql(u8, method, m.compact)) {
+    if (eql(u8, method, m.project_memory)) {
+        const request = try rpc.parse(synth.ProjectMemory, arena, params);
+        return connection.reply(id, try projectMemory(loop, arena, request));
+    } else if (eql(u8, method, m.compact)) {
         try loop.compact();
     } else if (eql(u8, method, m.detach)) {
         if (self.listener == null) return error.Unreachable;
@@ -1130,6 +1169,9 @@ fn describe(err: anyerror) []const u8 {
         error.UnknownSession => "no such session",
         error.HandoffChanged => "the handoff changed; reopen it before editing or clearing",
         error.HandoffTooLong => "the handoff fields must be at most 512 bytes each",
+        error.InvalidMemoryText => "memory text must be nonempty UTF-8 and at most 512 bytes",
+        error.MemoryContainsSecret => "the note appears to contain a secret; nothing was saved",
+        error.NoRepository => "project memory is unavailable for this checkout",
         error.InvalidHandoffMarkdown => Database.Handoff.editor_heading_hint,
         error.CheckoutUnavailable => "the session's checkout is missing or unavailable",
         error.SessionCwdUnavailable => "the session's working directory is missing or unavailable",
