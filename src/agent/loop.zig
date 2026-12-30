@@ -2577,7 +2577,7 @@ fn memoryFailure(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
         error.MemoryCommandUnavailable => "The exact command is unavailable. Cite another successful bash entry or skip this note.",
         error.MemoryCommandFromEarlierTurn => "Command evidence must come from this turn. Cite a successful bash entry in Project memory evidence or skip this note.",
         error.MemoryCommandOutsideCheckout => "This command ran outside the repository checkout. Don't save it as a verified repository command.",
-        error.SyntaxError, error.UnexpectedToken, error.UnknownField, error.InvalidEnumTag, error.DuplicateField, error.Overflow, error.InvalidNumber, error.LengthMismatch, error.BufferUnderrun, error.ValueTooLong => "Use a JSON object matching the save_project_memory tool schema.",
+        error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken, error.UnknownField, error.InvalidEnumTag, error.DuplicateField, error.Overflow, error.InvalidNumber, error.InvalidCharacter, error.LengthMismatch, error.BufferUnderrun, error.ValueTooLong => "Use a JSON object matching the save_project_memory tool schema.",
         else => "Synth couldn't save the note. Skip this automatic save.",
     };
     return std.mem.concat(allocator, u8, &.{ "Project memory not saved: ", reason });
@@ -5172,6 +5172,16 @@ test "memory recall prioritizes related notes within the rendered budget" {
     try testing.expect(std.mem.indexOf(u8, recall, "Use the frobnicator") != null);
     try testing.expect(std.mem.count(u8, recall, "\n- #") <= 4);
     try testing.expectEqual(@as(usize, 1), fixture.convo.messages.items.len);
+}
+
+test "truncated and fractional memory arguments receive schema guidance" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "{\"kind\":\"command\",", "{\"kind\":\"command\",\"message\":1.5}" }) |arguments| {
+        const err = if (parseMemory(a, arguments)) |_| return error.ExpectedParseFailure else |failure| failure;
+        try testing.expectEqualStrings("Project memory not saved: Use a JSON object matching the save_project_memory tool schema.", try memoryFailure(a, err));
+    }
 }
 
 test "post-tool feedback preserves a failed memory save's reason" {
