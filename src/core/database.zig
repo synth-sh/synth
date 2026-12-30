@@ -2265,11 +2265,13 @@ test "repository memory shares sourced notes across worktrees but not handoffs" 
     _ = try db.appendToolCall(message, 1, "reused", "bash", "{\"command\":\"zig build test\"}", "ok", "passed", 6, null);
     _ = try db.appendToolCall(message, 2, "running", "bash", "{\"command\":\"zig build\"}", "running", null, 0, null);
     var proposal: Memory.Proposal = .{ .kind = .command, .message = 1, .call = 0, .paths = &.{"build.zig"} };
-    try testing.expectError(error.InvalidMemorySource, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
+    try testing.expectError(error.MemoryCallUnsuccessful, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
     proposal.call = 2;
-    try testing.expectError(error.InvalidMemorySource, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
+    try testing.expectError(error.MemoryCallUnsettled, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
+    proposal.call = 3;
+    try testing.expectError(error.MemoryCallNotFound, Memory.add(db.conn, a, io, source, .{ .root = main }, proposal));
     proposal.call = 1;
-    try testing.expectError(error.InvalidMemorySource, Memory.add(db.conn, a, io, fresh, .{ .root = linked }, proposal));
+    try testing.expectError(error.MemoryMessageNotFound, Memory.add(db.conn, a, io, fresh, .{ .root = linked }, proposal));
     const id = try Memory.add(db.conn, a, io, source, .{ .root = main, .command_dir = "packages/mcp" }, proposal);
     try testing.expectError(error.MemoryContainsSecret, Memory.add(db.conn, a, io, source, .{ .root = main }, .{ .kind = .manual, .message = 0, .text = "API_KEY=supersecretvalue" }));
     const notes = try Memory.list(db.conn, a, p2, -1);

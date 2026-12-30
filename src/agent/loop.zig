@@ -1964,8 +1964,12 @@ fn pollRequest(self: *Loop) !bool {
     var rejected_memory = false;
     for (calls) |*call| {
         if (!std.mem.eql(u8, call.name, memory_tool.name)) continue;
-        const draft = parseMemory(safe_calls.allocator(), call.arguments) catch {
+        const draft = parseMemory(safe_calls.allocator(), call.arguments) catch |err| {
+            if (err == error.OutOfMemory) return err;
             call.arguments = "{}";
+            call.status = .failed;
+            call.result = try memoryFailure(safe_calls.allocator(), err);
+            call.result_bytes = call.result.?.len;
             rejected_memory = true;
             continue;
         };
@@ -2555,6 +2559,30 @@ fn parseMemory(a: std.mem.Allocator, arguments: []const u8) !Memory.Proposal {
     return draft;
 }
 
+fn memoryFailure(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
+    const reason = switch (err) {
+        error.MissingField => "Include both `kind` and `message`, using the Project memory evidence list.",
+        error.MemoryContainsSecret => "The proposal or cited command appears to contain a secret. Omit sensitive material; don't retry with the same input.",
+        error.InvalidMemoryProposal => "Use kind `command`, `decision`, or `gotcha`, at most 512 bytes of text, and at most eight paths.",
+        error.InvalidMemoryPath => "Use checkout-relative file paths (at most 256 bytes each), without parent-directory components.",
+        error.InvalidMemoryText => "Use nonempty UTF-8 note text up to 512 bytes. For commands, Synth saves the command itself.",
+        error.MemoryCallRequired => "For a command, include both `message` and the zero-based `call` from a successful bash entry in Project memory evidence.",
+        error.MemoryMessageNotFound => "That message reference isn't in this session. Copy `message` from Project memory evidence.",
+        error.MemoryAssistantMessageRequired, error.MemoryCallNotFound => "No tool call matches that pair. Copy both `message` and the zero-based `call` from the same Project memory evidence entry.",
+        error.MemoryCallUnsettled => "That tool call hasn't finished. Wait for it to succeed before citing it in a later tool batch.",
+        error.MemoryCallUnsuccessful => "That tool call did not succeed. Cite a successful entry from Project memory evidence instead.",
+        error.MemoryHumanMessageRequired => "Cite a user message from Project memory evidence and omit `call`.",
+        error.MemoryBashRequired => "A verified command must cite a successful bash entry, not another tool.",
+        error.MemoryReadOrBashRequired => "Cite a successful read or bash entry for a gotcha, or a user message without `call`.",
+        error.MemoryCommandUnavailable => "The exact command is unavailable. Cite another successful bash entry or skip this note.",
+        error.MemoryCommandFromEarlierTurn => "Command evidence must come from this turn. Cite a successful bash entry in Project memory evidence or skip this note.",
+        error.MemoryCommandOutsideCheckout => "This command ran outside the repository checkout. Don't save it as a verified repository command.",
+        error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken, error.UnknownField, error.InvalidEnumTag, error.DuplicateField, error.Overflow, error.InvalidNumber, error.InvalidCharacter, error.LengthMismatch, error.BufferUnderrun, error.ValueTooLong => "Use a JSON object matching the save_project_memory tool schema.",
+        else => "Synth couldn't save the note. Skip this automatic save.",
+    };
+    return std.mem.concat(allocator, u8, &.{ "Project memory not saved: ", reason });
+}
+
 fn applyMemory(self: *Loop, message_index: usize, i: usize) !void {
     const call = &self.conversation.messages.items[message_index].tool_calls[i];
     var state: std.heap.ArenaAllocator = .init(self.allocator);
@@ -2564,7 +2592,7 @@ fn applyMemory(self: *Loop, message_index: usize, i: usize) !void {
     const text = if (saved) |id|
         try Memory.savedText(self.allocator, id)
     else |err|
-        try std.fmt.allocPrint(self.allocator, "Project memory not saved: {s}.", .{@errorName(err)});
+        try memoryFailure(self.allocator, err);
     call.settle(if (saved) |_| .ok else |_| .failed, tool.monotonicMilliseconds(self.io));
     if (call.result) |old| self.allocator.free(old);
     call.result = text;
@@ -2578,9 +2606,9 @@ fn saveMemory(self: *Loop, a: std.mem.Allocator, arguments: []const u8) !i64 {
     var location: Memory.Location = .{ .root = self.project_root };
     if (proposal.kind == .command) {
         // The working directory is stable within a turn, not across turns or resume.
-        if (proposal.message < (self.turn_start_seq orelse return error.InvalidMemorySource)) return error.InvalidMemorySource;
+        if (proposal.message < (self.turn_start_seq orelse return error.MemoryCommandFromEarlierTurn)) return error.MemoryCommandFromEarlierTurn;
         const cwd = self.workingDirectory();
-        if (!paths.inside(self.project_root, cwd)) return error.InvalidMemorySource;
+        if (!paths.inside(self.project_root, cwd)) return error.MemoryCommandOutsideCheckout;
         location.command_dir = std.mem.trimStart(u8, cwd[self.project_root.len..], "/");
     }
     return Memory.add(self.db.?.conn, a, self.io, self.session_id orelse return error.NoSession, location, proposal);
@@ -2657,7 +2685,7 @@ fn withMemory(self: *const Loop, a: std.mem.Allocator, system: []const u8) ![]co
     return if (refs.written().len == 0)
         std.mem.concat(a, u8, &.{ system, recall.written() })
     else
-        std.mem.concat(a, u8, &.{ system, recall.written(), "\n\nProject memory evidence (for save_project_memory; cite only evidence that proves the fact):\n", refs.written() });
+        std.mem.concat(a, u8, &.{ system, recall.written(), "\n\nProject memory evidence (for save_project_memory): copy the message number and, for a tool entry, its zero-based call index. A command needs a bash entry; a decision needs a user entry with no call. Cite only evidence that proves the fact.\n", refs.written() });
 }
 
 fn applyHandoff(self: *Loop, message_index: usize, i: usize) !void {
@@ -5146,6 +5174,16 @@ test "memory recall prioritizes related notes within the rendered budget" {
     try testing.expectEqual(@as(usize, 1), fixture.convo.messages.items.len);
 }
 
+test "truncated and fractional memory arguments receive schema guidance" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "{\"kind\":\"command\",", "{\"kind\":\"command\",\"message\":1.5}" }) |arguments| {
+        const err = if (parseMemory(a, arguments)) |_| return error.ExpectedParseFailure else |failure| failure;
+        try testing.expectEqualStrings("Project memory not saved: Use a JSON object matching the save_project_memory tool schema.", try memoryFailure(a, err));
+    }
+}
+
 test "post-tool feedback preserves a failed memory save's reason" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5177,15 +5215,30 @@ test "a settled command becomes visible project memory and follows a fresh sessi
                 1 => return tools(a, "bash", "{\"command\":\"test -f build.zig\"}"),
                 2 => {
                     try testing.expect(std.mem.indexOf(u8, turn_args.system, "message 1, call 0: bash") != null);
+                    return tools(a, memory_tool.name, "{\"kind\":\"gotcha\",\"message\":0,\"text\":\"API_KEY=\\u0073upersecretvalue\"}");
+                },
+                3 => {
+                    try testing.expect(std.mem.indexOf(u8, convo.last().?.text, "appears to contain a secret") != null);
+                    const rejected = convo.messages.items[convo.messages.items.len - 2].tool_calls[0];
+                    try testing.expectEqualStrings("{}", rejected.arguments);
+                    try testing.expectEqual(Conversation.ToolCall.Status.failed, rejected.status);
+                    return tools(a, memory_tool.name, "{\"kind\":\"command\"}");
+                },
+                4 => {
+                    try testing.expect(std.mem.indexOf(u8, convo.last().?.text, "Include both `kind` and `message`") != null);
+                    return tools(a, memory_tool.name, "{\"kind\":\"command\",\"message\":1,\"call\":9}");
+                },
+                5 => {
+                    try testing.expect(std.mem.indexOf(u8, convo.last().?.text, "No tool call matches that pair") != null);
                     return tools(a, memory_tool.name, "{\"kind\":\"command\",\"message\":1,\"call\":0,\"paths\":[\"build.zig\"]}");
                 },
-                3 => try testing.expectEqual(@as(?i64, 1), Memory.savedId(convo.last().?.text)),
-                4 => {
+                6 => try testing.expectEqual(@as(?i64, 1), Memory.savedId(convo.last().?.text)),
+                7 => {
                     try testing.expect(std.mem.indexOf(u8, turn_args.system, "Verified command: test -f build.zig") != null);
                     try testing.expect(std.mem.indexOf(u8, turn_args.system, "message 1, tool call 0") != null);
                     try testing.expect(std.mem.indexOf(u8, turn_args.system, "possibly stale") != null);
                 },
-                5 => try testing.expect(std.mem.indexOf(u8, turn_args.system, "Verified command: test -f build.zig") == null),
+                8 => try testing.expect(std.mem.indexOf(u8, turn_args.system, "Verified command: test -f build.zig") == null),
                 else => return error.UnexpectedModelRequest,
             }
             return .{ .text = try a.dupe(u8, "Done.") };
@@ -5219,7 +5272,7 @@ test "a settled command becomes visible project memory and follows a fresh sessi
     try loop.submit("Run the build check again", .{});
     try settle(&loop);
     try testing.expectEqual(Outcome.done, loop.outcome.?);
-    try testing.expectEqual(@as(usize, 5), script.calls);
+    try testing.expectEqual(@as(usize, 8), script.calls);
 
     const a = fixture.scratch.allocator();
     try testing.expectError(error.MemoryContainsSecret, parseMemory(a, "{\"kind\":\"decision\",\"message\":0,\"text\":\"API_KEY=\\u0073upersecretvalue\"}"));
