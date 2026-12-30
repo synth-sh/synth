@@ -129,23 +129,31 @@ pub fn add(conn: Conn, a: std.mem.Allocator, io: std.Io, session: i64, location:
     var call_id: ?i64 = null;
     var text = proposal.text;
     if (proposal.kind != .manual) {
-        const row = try conn.row("SELECT id, role, origin FROM message WHERE session_id = ? AND seq = ?", .{ session, proposal.message }) orelse return error.InvalidMemorySource;
+        if (proposal.kind == .command and proposal.call == null) return error.MemoryCallRequired;
+        const row = try conn.row("SELECT id, role, origin FROM message WHERE session_id = ? AND seq = ?", .{ session, proposal.message }) orelse return error.MemoryMessageNotFound;
         defer row.deinit();
         message_id = row.int(0);
         if (proposal.call) |index| {
-            if (proposal.kind == .decision or !eql(row.text(1), "assistant")) return error.InvalidMemorySource;
-            const call = try conn.row("SELECT id, name, arguments FROM tool_call WHERE message_id = ? AND seq = ? AND status = 'ok'", .{ message_id, index }) orelse return error.InvalidMemorySource;
+            if (proposal.kind == .decision) return error.MemoryHumanMessageRequired;
+            if (!eql(row.text(1), "assistant")) return error.MemoryAssistantMessageRequired;
+            const call = try conn.row("SELECT id, name, arguments, status FROM tool_call WHERE message_id = ? AND seq = ?", .{ message_id, index }) orelse return error.MemoryCallNotFound;
             defer call.deinit();
+            const status = call.text(3);
+            if (eql(status, "pending") or eql(status, "running")) return error.MemoryCallUnsettled;
+            if (!eql(status, "ok")) return error.MemoryCallUnsuccessful;
             call_id = call.int(0);
             if (proposal.kind == .command) {
-                if (!eql(call.text(1), "bash")) return error.InvalidMemorySource;
-                const args = try std.json.parseFromSliceLeaky(struct { command: []const u8 }, a, call.text(2), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+                if (!eql(call.text(1), "bash")) return error.MemoryBashRequired;
+                const args = std.json.parseFromSliceLeaky(struct { command: []const u8 }, a, call.text(2), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.MemoryCommandUnavailable,
+                };
                 text = if (location.command_dir.len == 0)
                     try std.fmt.allocPrint(a, "Verified command: {s}", .{args.command})
                 else
                     try std.fmt.allocPrint(a, "Verified command (from {s}): {s}", .{ location.command_dir, args.command });
-            } else if (!eql(call.text(1), "read") and !eql(call.text(1), "bash")) return error.InvalidMemorySource;
-        } else if (proposal.kind == .command or !eql(row.text(1), "user") or !eql(row.text(2), "human")) return error.InvalidMemorySource;
+            } else if (!eql(call.text(1), "read") and !eql(call.text(1), "bash")) return error.MemoryReadOrBashRequired;
+        } else if (!eql(row.text(1), "user") or !eql(row.text(2), "human")) return error.MemoryHumanMessageRequired;
     }
     text = try clean(a, text);
     const snapshot = try Snapshot.capture(a, io, location.root, proposal.paths);
