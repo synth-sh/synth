@@ -434,22 +434,12 @@ pub fn title(self: *const Loop) []const u8 {
 pub fn resumeSession(self: *Loop, session_id: i64, limit: usize) !void {
     const db = self.db orelse return error.NoDatabase;
 
-    const total = try db.countMessages(session_id);
-    // Seqs restart per session, so old entries point at another session's rows.
-    self.message_ids.clearRetainingCapacity();
-
-    const context_count = try db.contextMessageCount(session_id);
-    const loaded = try db.loadMessages(self.allocator, session_id, std.math.maxInt(i64), @max(limit, context_count));
-    defer self.allocator.free(loaded);
-
-    std.mem.reverse(Conversation.Message, loaded);
     self.discardHookSubmission();
     self.endHookSession("resume");
     if (self.hook_flow.context) |context| self.allocator.free(context);
     self.hook_flow.context = null;
     self.hook_flow.reset(self.allocator);
-    self.prompt_cache.invalidate(self.allocator);
-    try self.conversation.adopt(loaded, total - @min(total, loaded.len));
+    try self.reloadConversation(session_id, limit);
 
     const hook_handle = try db.sessionPublicId(session_id, self.allocator);
     if (self.hook_flow.session_handle) |old| self.allocator.free(old);
@@ -466,6 +456,19 @@ pub fn resumeSession(self: *Loop, session_id: i64, limit: usize) !void {
     try self.restoreModel(session_id);
     try self.restoreAgent(session_id);
     try self.restoreTodos(session_id);
+}
+
+fn reloadConversation(self: *Loop, session_id: i64, limit: usize) !void {
+    const db = self.db orelse return error.NoDatabase;
+    const total = try db.countMessages(session_id);
+    const context_count = try db.contextMessageCount(session_id);
+    const loaded = try db.loadMessages(self.allocator, session_id, std.math.maxInt(i64), @max(limit, context_count));
+    defer self.allocator.free(loaded);
+    errdefer for (loaded) |*message| message.deinit(self.allocator);
+    std.mem.reverse(Conversation.Message, loaded);
+    try self.conversation.adopt(loaded, total - @min(total, loaded.len));
+    self.message_ids.clearRetainingCapacity();
+    self.prompt_cache.invalidate(self.allocator);
 }
 
 /// Leave the saved session intact and make the next prompt start a new one.
@@ -1118,7 +1121,7 @@ fn recordHuman(self: *Loop, text: []const u8, authorization: bool) !void {
 }
 
 fn finishSubmit(self: *Loop, prompt: []const u8, extras: Extras) !void {
-    try self.recordUserPrompt(prompt, extras);
+    try self.recordUserPrompt(prompt, extras, false);
     self.steps = 0;
     self.compacted_since_reply = false;
     self.repeats = 0;
@@ -1135,7 +1138,7 @@ fn finishSubmit(self: *Loop, prompt: []const u8, extras: Extras) !void {
     try self.ask();
 }
 
-fn recordUserPrompt(self: *Loop, prompt: []const u8, extras: Extras) !void {
+fn recordUserPrompt(self: *Loop, prompt: []const u8, extras: Extras, steering: bool) !void {
     var mentioned: mention.Resolved =
         mention.resolve(self.allocator, self.io, self.workingDirectory(), prompt) catch .{};
     defer mentioned.deinit(self.allocator);
@@ -1147,7 +1150,18 @@ fn recordUserPrompt(self: *Loop, prompt: []const u8, extras: Extras) !void {
 
     const submitted = try self.conversation.addUser(prompt, attachments, images);
     if (self.parent != null) submitted.origin = .agent else try self.recordHuman(prompt, false);
-    try self.persistMessage(self.conversation.messages.items.len - 1);
+    const index = self.conversation.messages.items.len - 1;
+    try self.persistMessage(index);
+    if (self.db) |db| if (self.parent == null) {
+        const message_id = self.message_ids.get(self.conversation.messages.items[index].seq).?;
+        if (steering) {
+            try db.markSteering(message_id);
+        } else {
+            var scratch: std.heap.ArenaAllocator = .init(self.allocator);
+            defer scratch.deinit();
+            try db.saveRewindState(scratch.allocator(), self.session_id.?, message_id, self.todos.items.items);
+        }
+    };
 }
 
 const pollHookFiles = HookFlow.pollHookFiles;
@@ -1332,7 +1346,7 @@ fn pollHooks(self: *Loop) !bool {
                 self.hook_flow.setNotice(self.allocator, reason);
             } else {
                 try self.acceptHookResult(&dispatch.result);
-                try self.recordUserPrompt(pending.prompt, pending.extras);
+                try self.recordUserPrompt(pending.prompt, pending.extras, true);
             }
             try self.ask();
         },
@@ -1603,7 +1617,7 @@ fn applySteering(self: *Loop) !void {
     while (self.steering.items.len > 0) {
         var pending = self.steering.orderedRemove(0);
         defer pending.deinit(self.allocator);
-        try self.recordUserPrompt(pending.prompt, pending.extras);
+        try self.recordUserPrompt(pending.prompt, pending.extras, true);
     }
 }
 
@@ -3403,17 +3417,51 @@ pub fn checkpointTurns(self: *Loop, arena: std.mem.Allocator) ![]Database.Checkp
     return db.checkpointTurns(session_id, arena);
 }
 
+pub fn rewindTurns(self: *Loop, arena: std.mem.Allocator) ![]Database.CheckpointTurn {
+    const db = self.db orelse return &.{};
+    const session_id = self.session_id orelse return &.{};
+    return db.rewindTurns(session_id, arena);
+}
+
+pub fn rewindPrompt(self: *Loop, arena: std.mem.Allocator, seq: u64) !Database.RewindPrompt {
+    const db = self.db orelse return error.NoDatabase;
+    return db.rewindPrompt(arena, self.session_id orelse return error.InvalidRewindPrompt, seq);
+}
+
+pub fn rewindConversation(self: *Loop, arena: std.mem.Allocator, seq: u64) !void {
+    if (self.isBusy()) return error.Busy;
+    const db = self.db orelse return error.NoDatabase;
+    const session_id = self.session_id orelse return error.InvalidRewindPrompt;
+    try db.rewindConversation(arena, session_id, seq);
+    try self.reloadConversation(session_id, self.conversation.max_messages);
+    try self.restoreTodos(session_id);
+    self.hook_flow.reset(self.allocator);
+    self.human_intent.deinit(self.allocator);
+    self.dropSteering();
+    self.pending_seq = null;
+    self.pending_index = 0;
+    self.turn_start_seq = null;
+    self.outcome = null;
+    self.last_error = null;
+    self.usage = .{};
+}
+
 /// Put every file the turns from `seq` on changed back the way it was before
 /// them, or with `apply` false, only say what that would do. Allocated in
 /// `arena`.
 pub fn rewind(self: *Loop, arena: std.mem.Allocator, seq: u64, apply: bool) ![]Rewound {
+    const changes = try self.rewindFiles(arena, seq, apply);
+    if (apply) if (self.db) |db| if (self.session_id) |session_id| try db.dropCheckpointsFrom(session_id, seq);
+    return changes;
+}
+
+pub fn rewindFiles(self: *Loop, arena: std.mem.Allocator, seq: u64, apply: bool) ![]Rewound {
     if (apply and self.isBusy()) return error.Busy;
     const db = self.db orelse return &.{};
     const session_id = self.session_id orelse return &.{};
-
     const restores = try db.checkpointsFrom(session_id, seq, arena);
     const out = try arena.alloc(Rewound, restores.len);
-    for (restores, out) |restore, *rewound| {
+    for (restores, out, 0..) |restore, *rewound, restored| {
         const current = readCheckpointed(self.io, arena, restore.path) catch null;
         const changed = if (restore.after_hash) |hash|
             current == null or std.hash.Wyhash.hash(0, current.?) != hash
@@ -3422,18 +3470,25 @@ pub fn rewind(self: *Loop, arena: std.mem.Allocator, seq: u64, apply: bool) ![]R
         rewound.* = .{ .path = restore.path, .removed = restore.content == null, .changed = changed };
         if (!apply) continue;
 
-        if (restore.content) |content| {
-            if (std.fs.path.dirname(restore.path)) |parent| std.Io.Dir.cwd().createDirPath(self.io, parent) catch {};
-            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = restore.path, .data = content });
-        } else {
-            std.Io.Dir.cwd().deleteFile(self.io, restore.path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
-        }
+        self.restoreCheckpoint(restore) catch |err| {
+            self.say("Rewind stopped after restoring {d} file(s). Could not restore {s}: {s}. Conversation unchanged.", .{ restored, restore.path, @errorName(err) });
+            return error.RewindFileFailed;
+        };
     }
-    if (apply) try db.dropCheckpointsFrom(session_id, seq);
     return out;
+}
+
+fn restoreCheckpoint(self: *Loop, restore: Database.Restore) !void {
+    const dir = std.Io.Dir.cwd();
+    if (restore.content) |content| {
+        if (std.fs.path.dirname(restore.path)) |parent| try dir.createDirPath(self.io, parent);
+        try dir.writeFile(self.io, .{ .sub_path = restore.path, .data = content });
+    } else {
+        dir.deleteFile(self.io, restore.path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
 }
 
 /// Hand every approved call to a worker. Denials skip straight to their result.
@@ -3736,6 +3791,8 @@ const FakeProvider = struct {
     quick: []const u8 = "ALLOW",
     careful: []const u8 = "VERDICT: ALLOW",
     judged: usize = 0,
+    forbidden_history: ?[]const u8 = null,
+    saw_forbidden_history: bool = false,
 
     fn provider(self: *FakeProvider) Provider {
         return .{ .name = "fake", .userdata = self, .respond = respond };
@@ -3775,6 +3832,9 @@ const FakeProvider = struct {
             };
         }
 
+        if (self.forbidden_history) |text| for (convo.messages.items) |message| {
+            if (std.mem.eql(u8, message.text, text)) self.saw_forbidden_history = true;
+        };
         const last = convo.last();
         const answering_tool = last != null and last.?.role == .tool;
         if (!answering_tool or self.loop_forever) {
@@ -4664,7 +4724,7 @@ test "auto mode does not wave a call through on an allowance that runs anything"
     try testing.expect(loop.needsNoDecision(&call));
 }
 
-test "a turn's file changes are kept, and undone back to the prompt that made them" {
+test "rewinding the conversation and two files restores the state before the selected turn" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one" });
@@ -4682,6 +4742,13 @@ test "a turn's file changes are kept, and undone back to the prompt that made th
     try loop.decide(.once);
     try settle(&loop);
 
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const session_id = loop.session_id.?;
+    try loop.todos.replace(&.{.{ .text = "before", .status = .pending }});
+    try loop.persistTodos();
+    try db.saveHandoff(arena, session_id, .{ .notes = .{ .goal = "before" } });
     fixture.fake.tool_arguments = "{\"path\":\"sub/b.txt\",\"content\":\"new\"}";
     try loop.submit("make b", .{});
     try settle(&loop);
@@ -4693,10 +4760,6 @@ test "a turn's file changes are kept, and undone back to the prompt that made th
     try settle(&loop);
     try loop.decide(.once);
     try settle(&loop);
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     const turns = try loop.checkpointTurns(arena);
     try testing.expectEqual(@as(usize, 3), turns.len);
@@ -4715,10 +4778,38 @@ test "a turn's file changes are kept, and undone back to the prompt that made th
     try testing.expect(preview[0].changed);
     try testing.expectEqualStrings("by hand", try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", arena, .unlimited));
 
-    _ = try loop.rewind(arena, turns[0].seq, true);
-    try testing.expectEqualStrings("one", try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", arena, .unlimited));
+    const child_call = (try db.toolCallId(loop.message_ids.get(turns[1].seq + 1).?, 0)).?;
+    const child = try db.createSubagentSession(loop.project_id.?, fixture.root, "model", session_id, child_call);
+    _ = try db.appendMessage(child, 0, "user", "subagent prompt", null, 0, .{ .call_id = "", .tool_name = "" });
+    try loop.todos.replace(&.{.{ .text = "after", .status = .done }});
+    try loop.persistTodos();
+    try db.saveHandoff(arena, session_id, .{ .notes = .{ .goal = "after" } });
+    try db.addApproval(loop.project_id.?, "bash", "zig test *");
+    try loop.compact();
+    try settle(&loop);
+
+    _ = try loop.rewindFiles(arena, turns[1].seq, true);
+    try loop.rewindConversation(arena, turns[1].seq);
+    try testing.expectEqualStrings("two", try fixture.tmp.dir.readFileAlloc(testing.io, "a.txt", arena, .unlimited));
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "sub/b.txt", .{}));
-    try testing.expectEqual(@as(usize, 0), (try loop.checkpointTurns(arena)).len);
+    try testing.expectEqual(@as(usize, 1), (try loop.checkpointTurns(arena)).len);
+    try testing.expectEqual(@as(usize, @intCast(turns[1].seq)), loop.conversation.messages.items.len);
+    try testing.expectEqualStrings("change a", loop.conversation.messages.items[0].text);
+    try testing.expectEqualStrings("before", loop.todos.items.items[0].text);
+    try testing.expectEqualStrings("before", (try db.loadHandoff(arena, session_id)).?.notes.goal);
+    try testing.expectEqual(null, try db.subagentSession(child_call));
+    try testing.expectEqual(@as(usize, 0), try db.countMessages(child));
+    try testing.expectEqual(@as(usize, 1), (try db.approvals(loop.project_id.?, arena)).len);
+
+    try loop.resumeSession(session_id, 50);
+    try testing.expectEqual(@as(usize, @intCast(turns[1].seq)), loop.conversation.messages.items.len);
+    fixture.fake.forbidden_history = "make b";
+    fixture.fake.tool_name = "list";
+    fixture.fake.tool_arguments = "{\"path\":\".\"}";
+    try loop.submit("try a different approach", .{});
+    try settle(&loop);
+    try testing.expect(!fixture.fake.saw_forbidden_history);
+    try testing.expectEqual(session_id, loop.session_id.?);
 }
 
 test "a file too large to checkpoint is still changed, and the person told it cannot be put back" {
