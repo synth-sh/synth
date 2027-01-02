@@ -94,11 +94,21 @@ Use `/approvals ask` to return to interactive approval.
 
 ### Rewind
 
-`/rewind` undoes what turns did to files. Before `write` or `edit` first changes
-a file in a turn, synth keeps what the file held; `/rewind` lists the prompts
-that changed files, shows what going back to before one would put back, flags
-anything changed since by other means, and restores it. Files changed through
-the shell are not tracked, and the transcript stays as it was.
+`/rewind` takes this session back to before a saved prompt. Choose **Files only**,
+**Conversation only**, or **Files and conversation**. If the selected turn changed
+checkpointed files, both is the default. Use ← and → to change modes when there
+are files to restore, then press Enter to confirm.
+
+A conversation rewind removes that prompt and everything after it from the
+transcript and model context. The prompt returns to the input, where you can
+edit and resend it. Subagent sessions from removed turns are dropped. Todos and
+handoff are restored when a pre-turn snapshot exists; older prompts warn when
+that state can't be restored. Standing checkout approvals stay in place.
+
+File rewind restores changes checkpointed by `write` and `edit`. The preview
+flags files changed since then, because restoring those files overwrites the
+later edits. Uncheckpointed edits, shell side effects, and background work are
+not undone. Conversation-only never changes files.
 
 ### Project memory
 

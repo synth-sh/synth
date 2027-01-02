@@ -476,10 +476,43 @@ fn performSynth(self: *Agent, connection: *Connection, id: rpc.Id, method: []con
         return connection.reply(id, try session.checkpoints(arena));
     } else if (eql(u8, method, m.rewind)) {
         const asked = try rpc.parse(synth.Rewind, arena, params);
-        const files = try session.stack.loop.rewind(arena, asked.seq, asked.apply);
-        for (files) |*file| file.path = projectRelative(session.stack.loop.project_root, file.path);
+        const revision: synth.RewindRevision = .{ .generation = session.rewind_generation, .next_seq = loop.conversation.next_seq };
+        if (asked.apply) {
+            if (loop.isBusy() or session.stack.runner.busy() or self.prompts.items.len != 0) return error.Busy;
+            if (asked.revision) |expected| {
+                if (!std.meta.eql(expected, revision)) return error.StaleRewind;
+            } else if (asked.mode.dropsConversation()) return error.StaleRewind;
+        }
+        const prompt = try loop.rewindPrompt(arena, asked.seq);
+        if (asked.apply) session.rewind_generation +%= 1;
+        const restores = if (!asked.apply)
+            try loop.rewindFiles(arena, asked.seq, false)
+        else switch (asked.mode) {
+            .files => try loop.rewind(arena, asked.seq, true),
+            .both => try loop.rewindFiles(arena, asked.seq, true),
+            .conversation => &.{},
+        };
+        const files = try arena.alloc(synth.RewindFile, restores.len);
+        for (restores, files) |file, *out| out.* = .{
+            .path = projectRelative(loop.project_root, file.path),
+            .changed = file.changed,
+            .removed = file.removed,
+        };
+        const dropped = asked.apply and asked.mode.dropsConversation();
+        if (dropped) {
+            try loop.rewindConversation(arena, asked.seq);
+            var sent = session.sent.keyIterator();
+            while (sent.next()) |seq| if (seq.* >= asked.seq) {
+                session.sent.removeByPtr(seq);
+            };
+            var calls = session.told_calls.keyIterator();
+            while (calls.next()) |place| if (place.seq >= asked.seq) {
+                session.told_calls.removeByPtr(place);
+            };
+            try self.sendSnapshots(session);
+        }
         if (asked.apply and files.len > 0) self.noticeFmt(.info, "Put back {d} file{s} as before that prompt", .{ files.len, if (files.len == 1) "" else "s" });
-        return connection.reply(id, files);
+        return connection.reply(id, synth.RewindResult{ .files = files, .has_state = prompt.has_state, .revision = revision, .prompt = if (dropped) prompt.text else null });
     } else if (eql(u8, method, m.change_directory) or eql(u8, method, m.add_directory)) {
         const asked = try rpc.parse(synth.Directory, arena, params);
         const action: Session.DirectoryAction = if (eql(u8, method, m.change_directory)) .change else .add;
@@ -1182,6 +1215,9 @@ fn describe(err: anyerror) []const u8 {
         error.ModelFixed => "this provider has only the one model",
         error.UnknownModel, error.UnknownCopilotModel => "no such model from this provider",
         error.Busy => "finish the turn first",
+        error.StaleRewind => "the session changed; reopen /rewind to preview it again",
+        error.InvalidRewindPrompt => "that prompt is no longer available to rewind",
+        error.RewindFileFailed => "not all files could be restored; conversation unchanged",
         error.HookBlocked => HooksCopy.blocked,
         error.UnknownSkill => "no such skill",
         error.UnknownConfigOption => "no such setting",
@@ -1670,6 +1706,7 @@ const Session = struct {
     sign_out: ?*SignOutTask = null,
     stack: *Stack,
     model_switch: ?ModelSwitch = null,
+    rewind_generation: u64 = 0,
     /// Every message sent, by seq, with a signature of the parts of it that
     /// change after it is appended.
     sent: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -3013,7 +3050,7 @@ const Session = struct {
     }
 
     fn checkpoints(self: *Session, arena: std.mem.Allocator) ![]const synth.Checkpoint {
-        const turns = try self.stack.loop.checkpointTurns(arena);
+        const turns = try self.stack.loop.rewindTurns(arena);
         const out = try arena.alloc(synth.Checkpoint, turns.len);
         for (turns, 0..) |turn, i| out[turns.len - 1 - i] = .{
             .seq = turn.seq,

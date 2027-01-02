@@ -63,7 +63,7 @@ pub const commands: []const Command = &.{
     .{ .name = "agent", .description = "switch mode: build, plan or review", .argument = optional_name },
     .{ .name = "mcp", .description = "turn MCP servers on and off" },
     .{ .name = "approvals", .description = "who decides calls: ask you, auto (a model judges), or all", .argument = .{ .optional = "ask|auto|all" } },
-    .{ .name = "rewind", .description = "put back files as they were before an earlier prompt" },
+    .{ .name = "rewind", .description = "rewind files, conversation, or both to an earlier prompt" },
     .{ .name = "memory", .description = "list, edit, or forget project notes", .argument = .{ .optional = "edit|forget|undo id [note]" } },
     .{ .name = "remember", .description = "save a project note", .argument = .{ .required = "note" } },
     .{ .name = "permissions", .description = "see, edit and remove what is always allowed here" },
