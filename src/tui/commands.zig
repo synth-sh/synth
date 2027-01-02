@@ -332,7 +332,7 @@ pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) 
             if (!self.rewind_picker.requested) return;
             if (listed.turns.len == 0) {
                 self.rewind_picker.requested = false;
-                try self.notification.show(ctx, .info, "No turn has changed a file yet");
+                try self.notification.show(ctx, .info, "No saved prompts to rewind");
             } else {
                 try self.rewind_picker.show(listed.turns);
             }
@@ -342,8 +342,14 @@ pub fn showAnswer(self: *Model, ctx: *vxfw.EventContext, answer: Mirror.Answer) 
             defer answer.deinit(self.allocator);
             if (rewound.applied) {
                 self.rewind_picker.close();
+                if (rewound.result.prompt) |prompt| {
+                    self.input.clear();
+                    self.held.clear();
+                    try self.input.insertText(prompt);
+                    try self.followDraft();
+                }
             } else {
-                try self.rewind_picker.preview(rewound.seq, rewound.files);
+                try self.rewind_picker.preview(rewound.seq, rewound.result);
             }
             ctx.redraw = true;
         },

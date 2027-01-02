@@ -1,9 +1,4 @@
-//! Undoing what turns did to files: pick the prompt to go back to, see which
-//! files that puts back, and confirm.
-//!
-//! Only changes made through synth's own `write` and `edit` are kept, so the
-//! confirmation names every file and flags the ones changed since by anything
-//! else, whose later changes going back would throw away.
+//! Choose a saved prompt and preview what rewinding it would change.
 
 const std = @import("std");
 const testing = std.testing;
@@ -11,7 +6,7 @@ const testing = std.testing;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
-const Loop = @import("../agent/loop.zig");
+const Mirror = @import("../acp/mirror.zig");
 const synth = @import("../acp/synth.zig");
 const theme = @import("theme.zig");
 const w = @import("widgets.zig");
@@ -25,7 +20,7 @@ const box_width: u16 = 76;
 /// Left and right padding inside the box.
 const pad: u16 = 2;
 
-const Stage = enum { closed, turns, files };
+const Stage = enum { closed, turns, confirm };
 
 stage: Stage = .closed,
 /// The list was asked for, and opens when it arrives.
@@ -36,7 +31,10 @@ allocator: std.mem.Allocator,
 /// Newest first, in `arena`.
 turns: []const synth.Checkpoint = &.{},
 /// What going back to `chosen` puts back, in `arena`.
-files: []const Loop.Rewound = &.{},
+files: []const synth.RewindFile = &.{},
+mode: synth.RewindMode = .conversation,
+has_state: bool = false,
+revision: synth.RewindRevision = .{ .generation = 0, .next_seq = 0 },
 chosen: u64 = 0,
 arena: std.heap.ArenaAllocator,
 
@@ -72,17 +70,20 @@ pub fn show(self: *Picker, turns: []const synth.Checkpoint) !void {
 
 /// What going back to `seq` would put back, to confirm. Ignored unless it is
 /// the turn asked about.
-pub fn preview(self: *Picker, seq: u64, files: []const Loop.Rewound) !void {
-    if (self.stage != .turns or seq != self.chosen) return;
+pub fn preview(self: *Picker, seq: u64, result: synth.RewindResult) !void {
+    if (self.stage != .turns or seq != self.chosen or self.cursor >= self.turns.len or self.turns[self.cursor].seq != seq) return;
     const arena = self.arena.allocator();
-    const copies = try arena.alloc(Loop.Rewound, files.len);
-    for (files, copies) |file, *copy| copy.* = .{
+    const copies = try arena.alloc(synth.RewindFile, result.files.len);
+    for (result.files, copies) |file, *copy| copy.* = .{
         .path = try arena.dupe(u8, file.path),
         .removed = file.removed,
         .changed = file.changed,
     };
     self.files = copies;
-    self.stage = .files;
+    self.mode = if (copies.len != 0 and self.turns[self.cursor].files != 0) .both else .conversation;
+    self.has_state = result.has_state;
+    self.revision = result.revision;
+    self.stage = .confirm;
 }
 
 pub fn close(self: *Picker) void {
@@ -96,7 +97,7 @@ pub const Action = union(enum) {
     /// Ask what going back to the server's `seq` would put back.
     preview: u64,
     /// Go back to it.
-    rewind: u64,
+    rewind: struct { seq: u64, choice: Mirror.RewindChoice },
 };
 
 pub fn handleKey(self: *Picker, key: vaxis.Key) Action {
@@ -112,12 +113,27 @@ pub fn handleKey(self: *Picker, key: vaxis.Key) Action {
             }
             return .none;
         },
-        .files => {
+        .confirm => {
             if (key.matches(vaxis.Key.escape, .{})) {
                 self.stage = .turns;
                 return .none;
             }
-            if (key.matches(vaxis.Key.enter, .{})) return .{ .rewind = self.chosen };
+            if (self.files.len != 0) {
+                if (key.matches(vaxis.Key.left, .{})) self.mode = switch (self.mode) {
+                    .files => .both,
+                    .conversation => .files,
+                    .both => .conversation,
+                };
+                if (key.matches(vaxis.Key.right, .{})) self.mode = switch (self.mode) {
+                    .files => .conversation,
+                    .conversation => .both,
+                    .both => .files,
+                };
+            }
+            if (key.matches(vaxis.Key.enter, .{})) return .{ .rewind = .{
+                .seq = self.chosen,
+                .choice = .{ .mode = self.mode, .revision = self.revision },
+            } };
             return .none;
         },
     }
@@ -144,12 +160,14 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
     const listed = switch (self.stage) {
         .closed => unreachable,
         .turns => self.turns.len - self.scroll,
-        .files => self.files.len,
+        .confirm => if (self.mode.restoresFiles()) self.files.len else 0,
     };
-    const visible: u16 = @intCast(@min(listed, max_rows));
-    const chrome: u16 = 6;
+    const chrome: u16 = if (self.stage == .confirm) 11 else 6;
+    if (size.width < 40 or size.height <= chrome) return null;
+    const row_limit = if (self.stage == .confirm) @min(max_rows, size.height - chrome) else max_rows;
+    const visible: u16 = @intCast(@min(listed, row_limit));
     const height: u16 = chrome + @max(visible, 1);
-    if (size.width < 40 or size.height < height) return null;
+    if (size.height < height) return null;
 
     const width = @min(box_width, size.width -| 4);
     const origin_row = (size.height -| height) / 2;
@@ -182,11 +200,24 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
             hint = w.writeText(surface, hint, hint_row, "↑↓", theme.on_card(theme.fg_muted).bold().cell);
             _ = w.writeText(surface, hint, hint_row, " move", theme.on_card(theme.fg_dim).cell);
         },
-        .files => {
-            _ = w.writeText(surface, pad, 1, "Put these back?", theme.on_card(theme.fg).bold().cell);
-            if (self.files.len == 0) _ = w.writeText(surface, pad, first_row, "nothing left to put back", theme.on_card(theme.fg_dim).cell);
+        .confirm => {
+            const title = switch (self.mode) {
+                .files => "Files only",
+                .conversation => "Conversation only",
+                .both => "Files and conversation",
+            };
+            _ = w.writeText(surface, pad, 1, title, theme.on_card(theme.fg).bold().cell);
+            _ = w.writeText(surface, pad, first_row, if (self.mode.dropsConversation())
+                "Drop this prompt and later turns."
+            else
+                "Conversation stays as it is.", theme.on_card(theme.fg_dim).cell);
+            if (!self.mode.restoresFiles()) _ = w.writeText(surface, pad, first_row + 1, "Files will not be changed.", theme.on_card(theme.fg_dim).cell);
+            if (self.mode.dropsConversation() and !self.has_state) {
+                _ = w.writeText(surface, pad, first_row + 2, "Todos and handoff stay as they are.", theme.on_card(theme.warning).cell);
+            }
+            const first_file = first_row + 3;
             for (self.files[0..visible], 0..) |file, i| {
-                const y: u16 = @intCast(first_row + i);
+                const y: u16 = @intCast(first_file + i);
                 const verb = if (file.removed) "remove " else "restore";
                 const x = w.writeText(surface, pad, y, verb, theme.on_card(if (file.removed) theme.danger else theme.fg_muted).cell);
                 const note = if (file.changed) "changed since" else "";
@@ -194,14 +225,17 @@ pub fn draw(self: *Picker, ctx: vxfw.DrawContext, parent: vxfw.Widget, size: vxf
                 _ = w.writeText(surface, x + 1, y, try fit(ctx.arena, file.path, room), theme.on_card(theme.fg).cell);
                 if (file.changed) w.writeTextRight(surface, y, pad, note, theme.on_card(theme.warning).cell);
             }
-            if (self.files.len > visible) {
+            if (self.mode.restoresFiles() and self.files.len > visible) {
                 const more = try std.fmt.allocPrint(ctx.arena, "and {d} more", .{self.files.len - visible});
-                w.writeTextRight(surface, hint_row, pad, more, theme.on_card(theme.fg_dim).cell);
+                w.writeTextRight(surface, hint_row - 3, pad, more, theme.on_card(theme.fg_dim).cell);
             }
-            var hint = w.writeText(surface, pad, hint_row, "enter", theme.on_card(theme.fg_muted).bold().cell);
-            hint = w.writeText(surface, hint, hint_row, " put back   ", theme.on_card(theme.fg_dim).cell);
-            hint = w.writeText(surface, hint, hint_row, "esc", theme.on_card(theme.fg_muted).bold().cell);
-            _ = w.writeText(surface, hint, hint_row, " pick another", theme.on_card(theme.fg_dim).cell);
+            const hint = w.writeText(surface, pad, hint_row, "enter", theme.on_card(theme.fg_muted).bold().cell);
+            _ = w.writeText(surface, pad, hint_row - 1, "No undo for shell or background work.", theme.on_card(theme.fg_dim).cell);
+            _ = w.writeText(surface, pad, hint_row - 2, "Uncheckpointed edits are not undone.", theme.on_card(theme.fg_dim).cell);
+            _ = w.writeText(surface, hint, hint_row, if (self.files.len != 0)
+                " confirm   ←→ mode   esc back"
+            else
+                " confirm   esc back", theme.on_card(theme.fg_dim).cell);
         },
     }
 
@@ -236,20 +270,24 @@ test "a turn is chosen, its files are shown, and only then put back" {
     const asked = picker.handleKey(.{ .codepoint = vaxis.Key.enter });
     try testing.expectEqual(@as(u64, 2), asked.preview);
 
-    try picker.preview(8, &.{.{ .path = "stale.txt", .removed = false, .changed = false }});
+    const revision: synth.RewindRevision = .{ .generation = 1, .next_seq = 9 };
+    try picker.preview(8, .{ .files = &.{.{ .path = "stale.txt", .removed = false, .changed = false }}, .has_state = true, .revision = revision });
     try testing.expectEqual(Stage.turns, picker.stage);
-    try picker.preview(2, &.{
+    try picker.preview(2, .{ .has_state = false, .revision = revision, .files = &.{
         .{ .path = "a.txt", .removed = false, .changed = true },
         .{ .path = "b.txt", .removed = true, .changed = false },
-    });
-    try testing.expectEqual(Stage.files, picker.stage);
+    } });
+    try testing.expectEqual(Stage.confirm, picker.stage);
+    try testing.expectEqual(synth.RewindMode.both, picker.mode);
     try testing.expectEqual(@as(usize, 2), picker.files.len);
 
     try testing.expectEqual(Action.none, picker.handleKey(.{ .codepoint = vaxis.Key.escape }));
     try testing.expectEqual(Stage.turns, picker.stage);
     _ = picker.handleKey(.{ .codepoint = vaxis.Key.enter });
-    try picker.preview(2, &.{});
-    try testing.expectEqual(@as(u64, 2), picker.handleKey(.{ .codepoint = vaxis.Key.enter }).rewind);
+    try picker.preview(2, .{ .files = &.{}, .has_state = true, .revision = revision });
+    const rewind = picker.handleKey(.{ .codepoint = vaxis.Key.enter }).rewind;
+    try testing.expectEqual(@as(u64, 2), rewind.seq);
+    try testing.expectEqual(synth.RewindMode.conversation, rewind.choice.mode);
     try testing.expectEqual(Action.cancel, blk: {
         picker.stage = .turns;
         break :blk picker.handleKey(.{ .codepoint = vaxis.Key.escape });

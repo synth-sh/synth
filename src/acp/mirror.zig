@@ -171,7 +171,7 @@ pub const Answer = union(enum) {
     checkpoints: struct { arena: std.heap.ArenaAllocator, turns: []const synth.Checkpoint },
     /// What a rewind put back, or with `applied` false would, in an arena of
     /// their own.
-    rewound: struct { arena: std.heap.ArenaAllocator, seq: u64, applied: bool, files: []const Loop.Rewound },
+    rewound: struct { arena: std.heap.ArenaAllocator, seq: u64, applied: bool, result: synth.RewindResult },
     /// The project's files, for `@` mentions.
     files: [][]const u8,
     /// The models the agent's provider offers, in an arena of their own.
@@ -1079,8 +1079,8 @@ fn answered(self: *Mirror, id: rpc.Id, message: rpc.Message) !void {
             try self.answers.ensureUnusedCapacity(self.allocator, 1);
             var kept: std.heap.ArenaAllocator = .init(self.allocator);
             errdefer kept.deinit();
-            const files = try rpc.parse([]const Loop.Rewound, kept.allocator(), result);
-            self.answers.appendAssumeCapacity(.{ .rewound = .{ .arena = kept, .seq = asked.seq, .applied = asked.apply, .files = files } });
+            const rewound = try rpc.parse(synth.RewindResult, kept.allocator(), result);
+            self.answers.appendAssumeCapacity(.{ .rewound = .{ .arena = kept, .seq = asked.seq, .applied = asked.apply, .result = rewound } });
         },
         .files => {
             const paths = try rpc.parse([]const []const u8, arena, result);
@@ -1433,8 +1433,10 @@ pub fn projectMemory(self: *Mirror, action: @FieldType(synth.ProjectMemory, "act
     try self.send(synth.method.project_memory, synth.ProjectMemory{ .sessionId = self.status.handle, .action = action, .id = id, .text = text }, .memory);
 }
 
-pub fn rewind(self: *Mirror, seq: u64, confirmed: bool) !void {
-    try self.send(synth.method.rewind, synth.Rewind{ .sessionId = self.status.handle, .seq = seq, .apply = confirmed }, .{ .rewind = .{ .seq = seq, .apply = confirmed } });
+pub const RewindChoice = struct { mode: synth.RewindMode, revision: synth.RewindRevision };
+
+pub fn rewind(self: *Mirror, seq: u64, choice: ?RewindChoice) !void {
+    try self.send(synth.method.rewind, synth.Rewind{ .sessionId = self.status.handle, .seq = seq, .apply = choice != null, .mode = if (choice) |selected| selected.mode else .files, .revision = if (choice) |selected| selected.revision else null }, .{ .rewind = .{ .seq = seq, .apply = choice != null } });
 }
 
 /// Ask for the project's standing allowances. They land on a later poll.
@@ -2104,20 +2106,64 @@ test "a turn's file changes are listed and put back from here" {
     try testing.expectEqualStrings("make a note", turn.prompt);
     try testing.expectEqual(@as(u32, 1), turn.files);
 
-    try mirror.rewind(turn.seq, false);
+    try mirror.rewind(turn.seq, null);
     const asked = try pollForAnswer(mirror);
     defer asked.deinit(testing.allocator);
     try testing.expect(!asked.rewound.applied);
-    try testing.expectEqual(@as(usize, 1), asked.rewound.files.len);
-    try testing.expectEqualStrings("note.txt", asked.rewound.files[0].path);
+    try testing.expectEqual(@as(usize, 1), asked.rewound.result.files.len);
+    try testing.expectEqualStrings("note.txt", asked.rewound.result.files[0].path);
 
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("acp", try std.Io.Dir.cwd().readFile(testing.io, note, &buffer));
-    try mirror.rewind(turn.seq, true);
+    try mirror.rewind(turn.seq, .{ .mode = .files, .revision = asked.rewound.result.revision });
     const done = try pollForAnswer(mirror);
     defer done.deinit(testing.allocator);
     try testing.expect(done.rewound.applied);
+    try testing.expect(done.rewound.result.prompt == null);
+    try testing.expect(convo.messages.items.len > 0);
     try testing.expectEqualStrings("before", try std.Io.Dir.cwd().readFile(testing.io, note, &buffer));
+}
+
+test "conversation-only rewind replaces the transcript and returns the draft without changing files" {
+    const fixture = try Agent.Fixture.create();
+    defer fixture.destroy();
+    const note = try std.fs.path.join(testing.allocator, &.{ fixture.project, "note.txt" });
+    defer testing.allocator.free(note);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = note, .data = "before" });
+
+    var convo: Conversation = .init(testing.allocator);
+    defer convo.deinit();
+    const mirror = try openFresh(fixture, &convo);
+    defer mirror.close();
+    const handle = try testing.allocator.dupe(u8, mirror.status.handle);
+    defer testing.allocator.free(handle);
+
+    const prompt = "make a note\nkeep the whole draft";
+    try mirror.submit(prompt, .{});
+    try pollUntil(mirror, awaitingApproval);
+    try mirror.decide(.once);
+    try pollUntil(mirror, finishedOne);
+    try mirror.listCheckpoints();
+    const listed = try pollForAnswer(mirror);
+    defer listed.deinit(testing.allocator);
+    const seq = listed.checkpoints.turns[0].seq;
+    try mirror.rewind(seq, null);
+    const preview = try pollForAnswer(mirror);
+    defer preview.deinit(testing.allocator);
+    try testing.expect(preview.rewound.result.has_state);
+    try testing.expectEqual(@as(usize, 1), preview.rewound.result.files.len);
+    try mirror.rewind(seq, .{ .mode = .conversation, .revision = preview.rewound.result.revision });
+    const applied = try pollForAnswer(mirror);
+    defer applied.deinit(testing.allocator);
+    try testing.expectEqualStrings(prompt, applied.rewound.result.prompt.?);
+    try testing.expectEqualStrings(handle, mirror.status.handle);
+    try testing.expectEqual(@as(usize, 0), convo.messages.items.len);
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("acp", try std.Io.Dir.cwd().readFile(testing.io, note, &buffer));
+    try mirror.listCheckpoints();
+    const remaining = try pollForAnswer(mirror);
+    defer remaining.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), remaining.checkpoints.turns.len);
 }
 
 fn approvingAll(mirror: *Mirror) bool {

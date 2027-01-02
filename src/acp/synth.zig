@@ -461,15 +461,45 @@ pub const Allowance = struct {
     pattern: []const u8,
 };
 
-/// A turn whose changes to files can be undone: the prompt that began it, by
-/// the agent's `seq`, and how many files it changed.
+/// A prompt that began a turn, and how many files it checkpointed.
 pub const Checkpoint = struct {
     seq: u64,
     prompt: []const u8,
     files: u32,
 };
 
-pub const Rewind = struct { sessionId: []const u8, seq: u64, apply: bool = false };
+pub const RewindMode = enum {
+    files,
+    conversation,
+    both,
+
+    pub fn restoresFiles(self: RewindMode) bool {
+        return self != .conversation;
+    }
+
+    pub fn dropsConversation(self: RewindMode) bool {
+        return self != .files;
+    }
+};
+
+pub const RewindRevision = struct { generation: u64, next_seq: u64 };
+
+pub const Rewind = struct {
+    sessionId: []const u8,
+    seq: u64,
+    apply: bool = false,
+    mode: RewindMode = .files,
+    revision: ?RewindRevision = null,
+};
+
+pub const RewindFile = struct { path: []const u8, removed: bool, changed: bool };
+
+pub const RewindResult = struct {
+    files: []const RewindFile,
+    has_state: bool,
+    revision: RewindRevision,
+    prompt: ?[]const u8 = null,
+};
 
 pub const SetApprovalMode = struct { sessionId: []const u8, mode: Config.Approvals };
 

@@ -444,8 +444,8 @@ pub fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: v
                 switch (self.rewind_picker.handleKey(key)) {
                     .none => {},
                     .cancel => self.rewind_picker.close(),
-                    .preview => |seq| try self.mirror.rewind(seq, false),
-                    .rewind => |seq| try self.mirror.rewind(seq, true),
+                    .preview => |seq| try self.mirror.rewind(seq, null),
+                    .rewind => |selected| try self.mirror.rewind(selected.seq, selected.choice),
                 }
                 return ctx.consumeAndRedraw();
             }

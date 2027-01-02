@@ -1044,6 +1044,84 @@ pub fn checkpointTurns(self: *Database, session_id: i64, arena: std.mem.Allocato
     return out.items;
 }
 
+const rewind_prompt = "m.role = 'user' AND m.origin IN ('human', 'unknown') AND m.steering = 0";
+
+pub fn rewindTurns(self: *Database, session_id: i64, arena: std.mem.Allocator) ![]CheckpointTurn {
+    var rows = try self.conn.rows(
+        "SELECT m.seq, m.text, (SELECT COUNT(*) FROM checkpoint c WHERE c.session_id = m.session_id AND c.seq = m.seq) " ++
+            "FROM message m WHERE m.session_id = ? AND " ++ rewind_prompt ++ " ORDER BY m.seq",
+        .{session_id},
+    );
+    defer rows.deinit();
+    var out: std.ArrayList(CheckpointTurn) = .empty;
+    while (rows.next()) |row| try out.append(arena, .{
+        .seq = @intCast(row.int(0)),
+        .prompt = try arena.dupe(u8, row.text(1)),
+        .files = @intCast(row.int(2)),
+    });
+    if (rows.err) |err| return err;
+    return out.items;
+}
+
+pub const RewindPrompt = struct { text: []const u8, has_state: bool };
+
+pub fn rewindPrompt(self: *Database, arena: std.mem.Allocator, session_id: i64, seq: u64) !RewindPrompt {
+    const row = try self.conn.row(
+        "SELECT m.text, r.message_id FROM message m LEFT JOIN rewind_state r ON r.message_id = m.id " ++
+            "WHERE m.session_id = ? AND m.seq = ? AND " ++ rewind_prompt,
+        .{ session_id, std.math.cast(i64, seq) orelse return error.InvalidRewindPrompt },
+    ) orelse return error.InvalidRewindPrompt;
+    defer row.deinit();
+    return .{ .text = try arena.dupe(u8, row.text(0)), .has_state = row.nullableInt(1) != null };
+}
+
+pub fn markSteering(self: *Database, message_id: i64) !void {
+    try self.conn.exec("UPDATE message SET steering = 1 WHERE id = ?", .{message_id});
+}
+
+pub fn saveRewindState(self: *Database, arena: std.mem.Allocator, session_id: i64, message_id: i64, todos: []const Todo.Item) !void {
+    const body = try std.json.Stringify.valueAlloc(arena, todos, .{});
+    try self.conn.exec(
+        "INSERT INTO rewind_state (message_id, todos, handoff, authorization_id) " ++
+            "VALUES (?1, ?2, (SELECT body FROM session_handoff WHERE session_id = ?3), " ++
+            "(SELECT COALESCE(MAX(id), 0) FROM human_authorization WHERE session_id = ?3))",
+        .{ message_id, body, session_id },
+    );
+}
+
+pub fn rewindConversation(self: *Database, arena: std.mem.Allocator, session_id: i64, seq: u64) !void {
+    try self.conn.execNoArgs("BEGIN IMMEDIATE");
+    errdefer self.conn.rollback();
+    const prompt = try self.rewindPrompt(arena, session_id, seq);
+    const cutoff: i64 = @intCast(seq);
+    if (prompt.has_state) {
+        const body, const auth_id = snapshot: {
+            const row = (try self.conn.row(
+                "SELECT r.todos, r.authorization_id FROM rewind_state r JOIN message m ON m.id = r.message_id WHERE m.session_id = ? AND m.seq = ?",
+                .{ session_id, cutoff },
+            )).?;
+            defer row.deinit();
+            break :snapshot .{ try arena.dupe(u8, row.text(0)), row.int(1) };
+        };
+        const todos = try std.json.parseFromSliceLeaky([]Todo.Item, arena, body, .{});
+        try self.setTodos(session_id, todos);
+        try self.clearHandoff(session_id);
+        try self.conn.exec(
+            "INSERT INTO session_handoff (session_id, body) " ++
+                "SELECT m.session_id, r.handoff FROM rewind_state r JOIN message m ON m.id = r.message_id " ++
+                "WHERE m.session_id = ? AND m.seq = ? AND r.handoff IS NOT NULL",
+            .{ session_id, cutoff },
+        );
+        try self.conn.exec("DELETE FROM human_authorization WHERE session_id = ? AND id > ?", .{ session_id, auth_id });
+    } else {
+        // Receipts use the next message sequence; equality can belong to the preceding turn.
+        try self.conn.exec("DELETE FROM human_authorization WHERE session_id = ? AND seq > ?", .{ session_id, cutoff });
+    }
+    try self.dropCheckpointsFrom(session_id, seq);
+    try self.conn.exec("DELETE FROM message WHERE session_id = ? AND seq >= ?", .{ session_id, cutoff });
+    try self.conn.commit();
+}
+
 /// A file as it stood before the turns from some seq on changed it.
 pub const Restore = struct {
     path: []const u8,
